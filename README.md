@@ -46,17 +46,24 @@ FilePilot/
 
 ```powershell
 conda create -n filepilot python=3.11 -y
+conda activate filepilot
 pip install -r requirements.txt
 ```
 
-本机已建好该环境。如果你的 PowerShell 未执行过 `conda init powershell`，
-`conda activate filepilot` 会静默失效（`python` 仍指向 base）。直接用 `scan.bat` /
-`test.bat`，它们内部写死了 `envs\filepilot\python.exe` 的绝对路径。
+`scan.bat` / `test.bat` 默认调用 PATH 上的 `python`，所以**先激活环境**再运行。
+
+如果你的 PowerShell 从未执行过 `conda init powershell`，
+`conda activate` 会静默失效（`python` 仍指向 base）。这种情况下可以绕过激活，
+把解释器路径交给脚本：
+
+```powershell
+$env:FILEPILOT_PYTHON = "C:\你的路径\envs\filepilot\python.exe"
+```
 
 ## 使用
 
 ```powershell
-cd "<项目目录>"
+cd <项目目录>
 
 .\scan.bat                          # 扫默认 workspace\input
 .\scan.bat "D:\待整理" 500            # 扫指定目录，最多返回 500 个文件
