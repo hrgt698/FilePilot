@@ -70,8 +70,25 @@ def build_registry(workspace_root: str | Path = DEFAULT_WORKSPACE) -> ToolRegist
     registry = ToolRegistry()
 
     def handle_scan_directory(directory: str, max_files: int) -> dict[str, Any]:
-        target = _resolve_within(root, directory)
-        return scan_directory(str(target), max_files=max_files)
+        try:
+            target = _resolve_within(root, directory)
+            return scan_directory(str(target), max_files=max_files)
+        # 这里做"错误信息脱敏"。
+        # scan_directory 抛出的异常消息里带着解析后的绝对路径
+        # （例如 Windows 的 C:\Users\<用户名>\...\workspace\input\资料），
+        # 而这条消息最终会被塞进 role="tool" 的消息交给模型。
+        # 模型只需要知道"哪个相对目录出了问题"，不需要知道用户的本机目录结构。
+        # 异常类型保持不变，Registry 统计的 error 字段因此仍然准确。
+        except FileNotFoundError:
+            raise FileNotFoundError(f"目录不存在: {directory}") from None
+        except NotADirectoryError:
+            raise NotADirectoryError(f"不是有效目录: {directory}") from None
+        except PermissionError:
+            raise PermissionError(f"无权访问目录: {directory}") from None
+        except OSError as exc:
+            raise RuntimeError(
+                f"文件系统操作失败: {type(exc).__name__}"
+            ) from None
 
     registry.register(
         name="scan_directory",

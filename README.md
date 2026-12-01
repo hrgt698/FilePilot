@@ -16,15 +16,17 @@ FilePilot/
 │   ├── main.py                 # CLI 入口（含 --list-tools）
 │   ├── core/                   # 与业务无关的 Agent 基础设施
 │   │   ├── __init__.py
-│   │   ├── tool_registry.py    # 通用工具注册 / 调用机制
-│   │   └── tool_setup.py       # 把具体工具装配进 Registry
+│   │   ├── tool_registry.py    # 通用工具注册 / 调用 / 结果信封
+│   │   ├── tool_runner.py      # 把 tool_calls 逐个执行成 role="tool" 消息
+│   │   └── tool_setup.py       # 把具体工具装配进 Registry（含路径边界与错误脱敏）
 │   └── tools/
 │       ├── __init__.py
 │       └── file_scanner.py     # 第一个 Agent 工具
 ├── tests/
 │   ├── test_file_scanner.py
 │   ├── test_tool_registry.py
-│   └── test_tool_setup.py
+│   ├── test_tool_setup.py
+│   └── test_tool_runner.py
 ├── demo/
 │   └── boundary/               # 截图用的 12 个演示文件
 ├── workspace/
@@ -102,6 +104,15 @@ python -m app.main --list-tools
   `{"ok": false, "tool_name": ..., "error": ..., "message": ...}`。
   覆盖四类失败：未注册的工具、arguments 不是合法 JSON、参数校验失败、handler 内部异常。
   一次工具调用失败不会打断 Agent 循环，模型能读到错误并决定下一步。
+- **错误信息脱敏**：失败信封里的 `message` 会被塞进 `role="tool"` 消息交给模型。
+  `tool_setup` 把 handler 抛出的异常统一改写为只含**相对路径**的说法
+  （`目录不存在: 资料` 而不是 `目录不存在: C:\Users\...\workspace\input\资料`），
+  异常类型保持不变，便于后续区分错误类别。开发者排查用的完整异常链在本地，
+  不进模型上下文。
+- **多工具调用串行执行**：模型可以在同一轮响应里提出多个 `tool_calls`，
+  这只是"请求"，不代表已经执行。`run_tool_calls()` 按模型给出的顺序逐个调用，
+  并保证 `tool_call_id` 一一对应。目前工具只读，串行代价可忽略；
+  将来接入移动 / 删除等写操作时，串行与确定顺序是避免目录冲突和覆盖的前提。
 - **相对路径**：输出 `relative_path` 而非绝对路径，避免在模型上下文中暴露本机完整路径。
 - **边界安全**：`scan_directory` 跳过符号链接，不越过传入目录的边界。
 - **资源控制**：`max_files`（默认 100，上限 500）限制单次返回数量，触达上限立即停止遍历。
@@ -115,9 +126,11 @@ python -m app.main --list-tools
 .\test.bat
 ```
 
-26 个用例，覆盖：
+33 个用例，覆盖：
 
 - 扫描：递归、目录不存在、误传文件、`max_files` 截断、恰好等于上限不误报、非法参数、复合后缀、扩展名边界
 - 注册中心：注册与执行、JSON 字符串参数、参数校验失败、未注册工具、重复注册、非法注册、Schema 导出、
   以及**handler 抛异常时返回失败信封而不是抛出**
-- 装配层：根目录与子目录扫描、`max_files` 透传、**路径越界拒绝**、参数范围、Schema 必填项
+- 装配层：根目录与子目录扫描、`max_files` 透传、**路径越界拒绝**、参数范围、Schema 必填项、
+  **错误消息不含本机绝对路径**
+- 执行层：多个 `tool_calls` 的顺序与 ID 对应、content 是 JSON 字符串、非法 JSON / 未知工具都变成失败消息

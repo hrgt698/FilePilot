@@ -79,6 +79,25 @@ def test_reject_out_of_range_max_files(workspace):
         assert "max_files" in envelope["message"]
 
 
+def test_error_message_does_not_leak_absolute_path(workspace):
+    # 这条消息会被塞进 role="tool" 交给模型，不能带出本机路径
+    envelope = scan(build_registry(workspace), directory="nope")
+
+    assert envelope["ok"] is False
+    assert envelope["error"] == "FileNotFoundError"
+    assert envelope["message"] == "目录不存在: nope"
+    assert str(workspace) not in envelope["message"]
+
+
+def test_file_instead_of_directory_message_is_relative(workspace):
+    envelope = scan(build_registry(workspace), directory="a.pdf")
+
+    assert envelope["ok"] is False
+    assert envelope["error"] == "NotADirectoryError"
+    assert envelope["message"] == "不是有效目录: a.pdf"
+    assert str(workspace) not in envelope["message"]
+
+
 def test_schema_marks_directory_required():
     registry = build_registry("workspace/input")
 

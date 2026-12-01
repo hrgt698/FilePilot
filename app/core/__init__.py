@@ -7,6 +7,7 @@ from app.core.tool_registry import (
     ToolRegistry,
     ToolRegistryError,
 )
+from app.core.tool_runner import run_tool_calls
 
 __all__ = [
     "Tool",
@@ -14,4 +15,5 @@ __all__ = [
     "ToolRegistryError",
     "ToolNotFoundError",
     "ToolArgumentsError",
+    "run_tool_calls",
 ]
