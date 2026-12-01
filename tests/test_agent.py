@@ -260,6 +260,34 @@ def test_tool_failure_envelope_is_fed_back_and_loop_continues(tmp_path):
     assert envelope["message"] == "目录不存在: 资料"
 
 
+def test_model_can_explore_directories_then_scan(tmp_path):
+    """先探查目录结构、再扫具体目录——这正是 list_directories 存在的理由。"""
+    (tmp_path / "images").mkdir()
+    (tmp_path / "images" / "a.png").write_text("x", encoding="utf-8")
+    (tmp_path / "readme.md").write_text("x", encoding="utf-8")
+    registry = build_registry(tmp_path)
+
+    client = FakeClient(
+        [
+            _tool_round(("call_1", "list_directories", '{"directory": "."}')),
+            _tool_round(("call_2", "scan_directory", '{"directory": "images"}')),
+            _Message(content="images 下只有 1 个文件。"),
+        ]
+    )
+    agent = Agent(client, "fake-model", registry)
+
+    result = agent.run("资料目录下面分了几类？")
+
+    assert result.steps == 3
+    assert [t.name for t in result.trace] == ["list_directories", "scan_directory"]
+    assert result.trace[0].envelope["result"]["directories"] == ["images"]
+    # 回显的是相对路径，模型上下文里不该出现本机目录
+    assert result.trace[0].envelope["result"]["directory"] == "."
+    assert str(tmp_path) not in json.dumps(result.messages, ensure_ascii=False)
+    assert result.trace[1].envelope["result"]["file_count"] == 1
+    assert result.answer == "images 下只有 1 个文件。"
+
+
 def test_max_steps_is_enforced():
     registry = FakeRegistry()
     script = [_tool_round((f"call_{i}", "echo", "{}")) for i in range(3)]

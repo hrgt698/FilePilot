@@ -2,6 +2,7 @@ import argparse
 import json
 
 from app.core.tool_setup import DEFAULT_WORKSPACE, build_registry
+from app.tools.dir_lister import DEFAULT_MAX_DIRECTORIES, list_directories
 from app.tools.file_scanner import DEFAULT_MAX_FILES, scan_directory
 
 
@@ -25,6 +26,17 @@ def main():
         action="store_true",
         help="打印已注册工具的 JSON Schema，不执行扫描",
     )
+    parser.add_argument(
+        "--list-dirs",
+        action="store_true",
+        help="只列出目录下的直接子目录，不扫描文件",
+    )
+    parser.add_argument(
+        "--max-dirs",
+        type=int,
+        default=DEFAULT_MAX_DIRECTORIES,
+        help=f"配合 --list-dirs 使用：最多返回多少个子目录（默认 {DEFAULT_MAX_DIRECTORIES}）",
+    )
     args = parser.parse_args()
 
     if args.list_tools:
@@ -38,8 +50,13 @@ def main():
         )
         return
 
+    if args.list_dirs:
+        result = list_directories(args.directory or ".", max_directories=args.max_dirs)
+        print(json.dumps(result, ensure_ascii=False, indent=4))
+        return
+
     if not args.directory:
-        parser.error("需要指定要扫描的目录，或使用 --list-tools")
+        parser.error("需要指定要扫描的目录，或使用 --list-tools / --list-dirs")
 
     result = scan_directory(args.directory, max_files=args.max_files)
 

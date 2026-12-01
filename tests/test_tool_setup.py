@@ -4,6 +4,8 @@ tool_registry 只保证参数类型合法，
 "这个路径能访问哪里"是 tool_setup 的责任，必须单独测。
 """
 
+import json
+
 import pytest
 
 from app.core.tool_setup import build_registry
@@ -107,3 +109,103 @@ def test_schema_marks_directory_required():
     assert "max_files" in schema["properties"]
     assert schema["required"] == ["directory"]
     assert schema["properties"]["max_files"]["default"] == 100
+
+
+# ---------- list_directories ----------
+
+
+def list_dirs(registry, **arguments):
+    return registry.execute("list_directories", arguments)
+
+
+def test_both_tools_registered():
+    registry = build_registry("workspace/input")
+
+    assert set(registry.names()) == {"scan_directory", "list_directories"}
+
+
+def test_list_dirs_defaults_to_root(workspace):
+    envelope = list_dirs(build_registry(workspace))
+
+    # directory 有默认值 "."，模型不知道该从哪一层开始时可以直接调
+    assert envelope["ok"] is True
+    assert envelope["result"]["directories"] == ["images"]
+
+
+def test_list_dirs_subdirectory(workspace):
+    (workspace / "images" / "nested").mkdir()
+
+    envelope = list_dirs(build_registry(workspace), directory="images")
+
+    assert envelope["result"]["directories"] == ["nested"]
+
+
+@pytest.mark.parametrize(
+    "bad_directory",
+    ["..", "../", "images/../../", "C:/Windows", "/etc"],
+)
+def test_list_dirs_rejects_path_escape(workspace, bad_directory):
+    envelope = list_dirs(build_registry(workspace), directory=bad_directory)
+
+    assert envelope["ok"] is False
+    assert envelope["tool_name"] == "list_directories"
+    assert envelope["error"] == "ValueError"
+
+
+def test_list_dirs_error_message_does_not_leak_absolute_path(workspace):
+    envelope = list_dirs(build_registry(workspace), directory="nope")
+
+    assert envelope["ok"] is False
+    assert envelope["error"] == "FileNotFoundError"
+    assert envelope["message"] == "目录不存在: nope"
+    assert str(workspace) not in envelope["message"]
+
+
+def test_missing_directory_is_reported_by_both_tools(workspace):
+    """两个工具对同一个坏目录给出的说法要一致，模型不必区分是哪层报的错。"""
+    registry = build_registry(workspace)
+
+    scan_envelope = scan(registry, directory="nope")
+    list_envelope = list_dirs(registry, directory="nope")
+
+    assert scan_envelope["message"] == list_envelope["message"]
+
+
+def test_list_dirs_result_does_not_leak_absolute_path(workspace):
+    """工具内部回显的路径必须是模型给的那个相对写法。
+
+    这条回归来自真实运行：handler 把解析后的绝对路径传给 list_directories，
+    工具又原样回显，结果整条本机路径跟着 role="tool" 消息进了模型上下文。
+    """
+    envelope = list_dirs(build_registry(workspace))
+
+    assert envelope["ok"] is True
+    assert envelope["result"]["directory"] == "."
+    assert str(workspace) not in json.dumps(envelope, ensure_ascii=False)
+
+
+def test_list_dirs_echoes_relative_subdirectory(workspace):
+    envelope = list_dirs(build_registry(workspace), directory="images")
+
+    assert envelope["result"]["directory"] == "images"
+    assert str(workspace) not in json.dumps(envelope, ensure_ascii=False)
+
+
+def test_scan_result_does_not_leak_absolute_path(workspace):
+    """两个工具的结果信封都不能带本机路径，模型上下文里只该有相对路径。"""
+    envelope = scan(build_registry(workspace), directory=".")
+
+    assert envelope["ok"] is True
+    assert str(workspace) not in json.dumps(envelope, ensure_ascii=False)
+
+
+def test_list_dirs_schema_has_default_directory():
+    registry = build_registry("workspace/input")
+    tools = {tool["function"]["name"]: tool for tool in registry.to_openai_tools()}
+
+    schema = tools["list_directories"]["function"]["parameters"]
+
+    # directory 有默认值，所以没有必填字段；Pydantic 此时不会输出 required 键
+    assert schema.get("required", []) == []
+    assert schema["properties"]["max_directories"]["default"] == 100
+

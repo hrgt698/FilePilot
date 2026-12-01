@@ -7,6 +7,7 @@
 - 第一阶段：File Scanner，把文件系统状态转换成结构化数据
 - 第二阶段：Tool Registry，为 Tool Calling 准备通用注册与调用机制
 - 第三阶段：Agent Loop，模型自行决定调哪个工具，结果回填后继续推理直到给出结论
+- 当前补充：`list_directories`，让 Agent 先探查目录结构，不再靠猜目录名
 
 ## 目录结构
 
@@ -14,7 +15,7 @@
 FilePilot/
 ├── app/
 │   ├── __init__.py
-│   ├── main.py                 # CLI 入口（含 --list-tools）
+│   ├── main.py                 # CLI 入口（含 --list-tools / --list-dirs）
 │   ├── agent/
 │   │   ├── __init__.py
 │   │   └── agent.py            # Agent Loop：攒消息 → 请求 → 执行工具 → 回填
@@ -26,12 +27,14 @@ FilePilot/
 │   │   └── tool_setup.py       # 把具体工具装配进 Registry（含路径边界与错误脱敏）
 │   └── tools/
 │       ├── __init__.py
-│       └── file_scanner.py     # 第一个 Agent 工具
+│       ├── file_scanner.py     # 扫描文件元数据
+│       └── dir_lister.py       # 只列直接子目录，不递归
 ├── scripts/
 │   ├── probe_tool_call.py      # 只验证"模型会不会请求工具"，不执行
 │   └── ask_agent.py            # 跑完整闭环，打印每一轮的工具调用与回执
 ├── tests/
 │   ├── test_file_scanner.py
+│   ├── test_dir_lister.py
 │   ├── test_tool_registry.py
 │   ├── test_tool_setup.py
 │   ├── test_tool_runner.py
@@ -136,6 +139,30 @@ python -m app.main --list-tools
 - **`file_count` 语义**：本次返回的文件数量，**不等于**目录实际总文件数。
 - **复合后缀**：`get_extension` 会把 `.tar.gz`、`.tar.zst` 这类归档后缀完整识别。
 
+## 两个工具的分工
+
+`scan_directory` 回答"这里有哪些文件"，`list_directories` 回答"这里分了几类"。
+前者递归到底，后者只看一层——这是刻意的：
+
+- **不递归**：Agent 应该一层一层往下钻，而不是一次把整棵目录树塞进上下文。
+  一层几十个分类、递归三层就是几千个名字，tokens 花光了对决策没有帮助。
+- **只回目录名**：不返回绝对路径，也不返回文件。文件名该由 `scan_directory` 给。
+- **`max_directories`**（默认 100，上限 500）与 `file_count` 同一个口径：
+  触达上限即 `truncated=true`，并且用"多探一个目录"判定，恰好等于上限不误报。
+- **符号链接跳过**：指向 workspace 外面的链接目录不该被当作可探索的分类。
+- **`directory` 有默认值 `.`**：模型不知道从哪一层开始时，直接列根目录是安全起点。
+
+`list_directories` 是这一轮真实运行逼出来的：模型拿不到目录名，只能猜，
+于是猜出一个不存在的「资料」，绕了一圈才发现目录叫 `images`。
+给它一个专门的探查动作，猜目录这条路径就不需要存在了。
+
+> 一个真实的坑：`list_directories` 最初把 `directory` 原样回显，
+> 而 handler 传给它的是 `_resolve_within()` 解析后的**绝对路径**，
+> 于是整条 `C:\Users\<用户名>\...` 跟着 `role="tool"` 消息进了模型上下文——
+> 正是脱敏要防的东西，从一个没想到的字段漏了出去。
+> 修法是在装配层把回显改回模型给的那个相对写法，并补了断言
+> `str(workspace) not in json.dumps(envelope)`。
+
 ## 接入模型与 Agent Loop
 
 `llm_client.py` 只负责连接：`base_url` 指向 `https://api.deepseek.com`（OpenAI 兼容），
@@ -187,8 +214,25 @@ $env:FILEPILOT_PYTHON = "C:\你的路径\envs\filepilot\python.exe"
 第 3 轮才给出结论。这就是把异常转成信封、而不是让程序 Traceback 的意义。
 
 **为什么还需要 `max_steps`**：脱敏之后模型看不到真实目录名，会靠猜，
-猜错就重扫，天然有绕圈的可能。步数上限是最后一道闸，
-system prompt 里也提示了"不确定目录名时先扫 `.`，从 `relative_path` 里确认"。
+猜错就重扫，天然有绕圈的可能。步数上限是最后一道闸。
+
+补上 `list_directories` 之后，同样的场景不再靠猜（`python scripts/ask_agent.py "帮我看看资料目录下面分了哪些类别，每类里有多少文件？"`）：
+
+```
+[第 1 轮] 模型请求工具
+  - list_directories({"directory": "."})
+    -> ok=true   directory=. directories=['images']
+[第 2 轮] 模型请求工具
+  - list_directories({"directory": "images"})
+    -> ok=true   directory=images directories=[]
+[第 3 轮] 模型请求工具
+  - scan_directory({"directory": "images", "max_files": 200})
+    -> ok=true   file_count=1 truncated=False
+```
+
+先列根目录拿到真实分类，再确认 `images` 里面没有更深一层，最后才扫文件。
+每一步的依据都来自上一步的真实返回，而不是模型的想象。这就从"猜对为止"
+变成了"看到再决定"。
 
 ## 测试
 
@@ -196,13 +240,17 @@ system prompt 里也提示了"不确定目录名时先扫 `.`，从 `relative_pa
 .\test.bat
 ```
 
-45 个用例，覆盖：
+74 个用例（另有 1 个在 Windows 上因无法创建目录符号链接而自动跳过），覆盖：
 
 - 扫描：递归、目录不存在、误传文件、`max_files` 截断、恰好等于上限不误报、非法参数、复合后缀、扩展名边界
+- 目录枚举：只列目录不列文件、不递归、空目录、`max_directories` 截断、恰好等于上限不误报、
+  排序稳定、非法上限、目录不存在、误传文件、符号链接跳过
 - 注册中心：注册与执行、JSON 字符串参数、参数校验失败、未注册工具、重复注册、非法注册、Schema 导出、
   以及**handler 抛异常时返回失败信封而不是抛出**
-- 装配层：根目录与子目录扫描、`max_files` 透传、**路径越界拒绝**、参数范围、Schema 必填项、
-  **错误消息不含本机绝对路径**
+- 装配层：根目录与子目录、`max_files` / `max_directories` 透传、**路径越界拒绝**、参数范围、Schema 必填项、
+  **错误消息不含本机绝对路径**、**结果信封不含本机绝对路径（含 `directory` 回显）**
 - 执行层：多个 `tool_calls` 的顺序与 ID 对应、content 是 JSON 字符串、非法 JSON / 未知工具都变成失败消息
 - 循环层（用假 client，不消耗额度）：无工具调用时一步结束、assistant 的 `tool_calls` 原样保留且只含三个字段、
-  `tool_call_id` 配对、同一轮多个调用的顺序、第二次请求的消息序列、工具失败后循环继续、步数上限、空输入
+  `tool_call_id` 配对、同一轮多个调用的顺序、第二次请求的消息序列、工具失败后循环继续、
+  **先探查目录再扫描的完整链路**、步数上限、空输入
+

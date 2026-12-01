@@ -8,15 +8,42 @@
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 from pathlib import Path
 from typing import Any
 
 from pydantic import BaseModel, ConfigDict, Field
 
 from app.core.tool_registry import ToolRegistry
+from app.tools.dir_lister import DEFAULT_MAX_DIRECTORIES, list_directories
 from app.tools.file_scanner import scan_directory
 
 DEFAULT_WORKSPACE = "workspace/input"
+
+
+@contextmanager
+def _sanitized_errors(directory: str):
+    """把 handler 抛出的异常改写成"只含相对路径"的说法。
+
+    这些消息最终会被塞进 role="tool" 交给模型，而 Python 侧的异常消息里
+    往往带着解析后的绝对路径（例如 C:\\Users\\<用户名>\\...\\workspace\\input\\资料）。
+    模型只需要知道"哪个相对目录出了问题"，不需要知道用户的本机目录结构。
+
+    异常类型保持不变（去掉原始异常链），Registry 统计的 error 字段因此仍然准确。
+    ValueError 不在这里处理：路径越界本身就是要原样告诉模型的语义错误。
+    """
+    try:
+        yield
+    except FileNotFoundError:
+        raise FileNotFoundError(f"目录不存在: {directory}") from None
+    except NotADirectoryError:
+        raise NotADirectoryError(f"不是有效目录: {directory}") from None
+    except PermissionError:
+        raise PermissionError(f"无权访问目录: {directory}") from None
+    except OSError as exc:
+        raise RuntimeError(f"文件系统操作失败: {type(exc).__name__}") from None
+
+
 
 
 class ScanDirectoryArgs(BaseModel):
@@ -37,6 +64,27 @@ class ScanDirectoryArgs(BaseModel):
         ge=1,
         le=500,
         description="最多返回多少个文件，避免一次把目录全量塞进模型上下文",
+    )
+
+
+class ListDirectoriesArgs(BaseModel):
+    """list_directories 工具的参数。"""
+
+    model_config = ConfigDict(extra="forbid")
+
+    # 有默认值。模型不知道从哪一层开始时，直接列根目录是安全的起点
+    directory: str = Field(
+        default=".",
+        description=(
+            "相对 workspace 根目录的目录路径，'.' 表示根目录本身。"
+            "不接受绝对路径，也不允许包含 '..'"
+        ),
+    )
+    max_directories: int = Field(
+        default=DEFAULT_MAX_DIRECTORIES,
+        ge=1,
+        le=500,
+        description="最多返回多少个直接子目录",
     )
 
 
@@ -70,25 +118,21 @@ def build_registry(workspace_root: str | Path = DEFAULT_WORKSPACE) -> ToolRegist
     registry = ToolRegistry()
 
     def handle_scan_directory(directory: str, max_files: int) -> dict[str, Any]:
-        try:
+        with _sanitized_errors(directory):
             target = _resolve_within(root, directory)
             return scan_directory(str(target), max_files=max_files)
-        # 这里做"错误信息脱敏"。
-        # scan_directory 抛出的异常消息里带着解析后的绝对路径
-        # （例如 Windows 的 C:\Users\<用户名>\...\workspace\input\资料），
-        # 而这条消息最终会被塞进 role="tool" 的消息交给模型。
-        # 模型只需要知道"哪个相对目录出了问题"，不需要知道用户的本机目录结构。
-        # 异常类型保持不变，Registry 统计的 error 字段因此仍然准确。
-        except FileNotFoundError:
-            raise FileNotFoundError(f"目录不存在: {directory}") from None
-        except NotADirectoryError:
-            raise NotADirectoryError(f"不是有效目录: {directory}") from None
-        except PermissionError:
-            raise PermissionError(f"无权访问目录: {directory}") from None
-        except OSError as exc:
-            raise RuntimeError(
-                f"文件系统操作失败: {type(exc).__name__}"
-            ) from None
+
+    def handle_list_directories(
+        directory: str = ".", max_directories: int = DEFAULT_MAX_DIRECTORIES
+    ) -> dict[str, Any]:
+        with _sanitized_errors(directory):
+            target = _resolve_within(root, directory)
+            result = list_directories(str(target), max_directories=max_directories)
+
+        # 工具内部回显的是它收到的路径，也就是上面的绝对路径。
+        # 换成模型给的那个相对写法再交出去，否则绝对路径会跟着结果进模型上下文。
+        result["directory"] = directory
+        return result
 
     registry.register(
         name="scan_directory",
@@ -100,6 +144,17 @@ def build_registry(workspace_root: str | Path = DEFAULT_WORKSPACE) -> ToolRegist
         ),
         args_model=ScanDirectoryArgs,
         handler=handle_scan_directory,
+    )
+
+    registry.register(
+        name="list_directories",
+        description=(
+            "列出指定目录下的直接子目录名。不递归、不返回文件、不返回绝对路径。"
+            "在扫描文件之前先用它了解目录结构，不要凭猜测填写目录名。"
+            "返回 truncated 为 true 时，说明子目录数量被 max_directories 截断。"
+        ),
+        args_model=ListDirectoriesArgs,
+        handler=handle_list_directories,
     )
 
     return registry

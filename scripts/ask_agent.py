@@ -25,6 +25,11 @@ def summarize(envelope: dict) -> str:
         return f"ok=false  {envelope.get('error')}: {envelope.get('message')}"
 
     result = envelope.get("result")
+    if isinstance(result, dict) and "directories" in result:
+        return (
+            f"ok=true   directory={result['directory']} "
+            f"directories={result['directories']}"
+        )
     if isinstance(result, dict) and "file_count" in result:
         return f"ok=true   file_count={result['file_count']} truncated={result['truncated']}"
     return "ok=true   " + json.dumps(result, ensure_ascii=False)[:120]
