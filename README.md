@@ -5,7 +5,8 @@
 当前进度：
 
 - 第一阶段：File Scanner，把文件系统状态转换成结构化数据
-- 第二阶段（进行中）：Tool Registry，为 Tool Calling 准备通用注册与调用机制
+- 第二阶段：Tool Registry，为 Tool Calling 准备通用注册与调用机制
+- 第三阶段：Agent Loop，模型自行决定调哪个工具，结果回填后继续推理直到给出结论
 
 ## 目录结构
 
@@ -14,19 +15,27 @@ FilePilot/
 ├── app/
 │   ├── __init__.py
 │   ├── main.py                 # CLI 入口（含 --list-tools）
+│   ├── agent/
+│   │   ├── __init__.py
+│   │   └── agent.py            # Agent Loop：攒消息 → 请求 → 执行工具 → 回填
 │   ├── core/                   # 与业务无关的 Agent 基础设施
 │   │   ├── __init__.py
+│   │   ├── llm_client.py       # DeepSeek 客户端（OpenAI 兼容接口）
 │   │   ├── tool_registry.py    # 通用工具注册 / 调用 / 结果信封
 │   │   ├── tool_runner.py      # 把 tool_calls 逐个执行成 role="tool" 消息
 │   │   └── tool_setup.py       # 把具体工具装配进 Registry（含路径边界与错误脱敏）
 │   └── tools/
 │       ├── __init__.py
 │       └── file_scanner.py     # 第一个 Agent 工具
+├── scripts/
+│   ├── probe_tool_call.py      # 只验证"模型会不会请求工具"，不执行
+│   └── ask_agent.py            # 跑完整闭环，打印每一轮的工具调用与回执
 ├── tests/
 │   ├── test_file_scanner.py
 │   ├── test_tool_registry.py
 │   ├── test_tool_setup.py
-│   └── test_tool_runner.py
+│   ├── test_tool_runner.py
+│   └── test_agent.py           # 用假 client 离线测试循环，不消耗额度
 ├── demo/
 │   └── boundary/               # 截图用的 12 个演示文件
 ├── workspace/
@@ -127,13 +136,59 @@ python -m app.main --list-tools
 - **`file_count` 语义**：本次返回的文件数量，**不等于**目录实际总文件数。
 - **复合后缀**：`get_extension` 会把 `.tar.gz`、`.tar.zst` 这类归档后缀完整识别。
 
+## 接入模型与 Agent Loop
+
+`llm_client.py` 只负责连接：`base_url` 指向 `https://api.deepseek.com`（OpenAI 兼容），
+模型名固定 `deepseek-v4-flash`，key 从项目根的 `.env` 读取。
+模型名的合法取值只有 `deepseek-v4-flash` 与 `deepseek-v4-pro`，写成 `deepseek-flash` 会 400。
+
+`agent.py` 负责调度。一次 `run()` 的流程：
+
+1. 组装 `messages`：`system` + `user`
+2. 带着 `registry.to_openai_tools()` 发请求，`tool_choice="auto"`
+3. 模型没返回 `tool_calls` → 这一轮就是最终回答，结束
+4. 有 `tool_calls` → 先把 assistant 的**原样** `tool_calls` 消息追加进 `messages`
+5. `run_tool_calls()` 逐个执行，产出 `role="tool"` 消息，紧跟第 4 步之后追加
+6. 回到第 2 步；超过 `max_steps`（默认 6）抛 `AgentLoopError`
+
+两条硬约束，错了接口直接 400：
+
+- **assistant 的 `tool_calls` 消息必须保留**，`id` 一个字符都不能改。后面每条 `role="tool"` 消息靠
+  `tool_call_id` 与之配对，少一条或对不上都会报错。
+- **顺序不能乱**：assistant 的 `tool_calls` 之后必须紧跟对应的 tool 消息，中间插入任何其他消息都不合法。
+
+回填的 assistant 消息只保留 `role` / `content` / `tool_calls` 三个字段。
+刻意不用 `message.model_dump()`——SDK 会把 `reasoning_content` 之类一起带上，
+回填时可能触发接口对未知字段的校验。
+
+一次真实运行（`python scripts/ask_agent.py`）：
+
+```
+[第 1 轮] 模型请求工具
+  - scan_directory({"directory": ".", "max_files": 100})
+    -> ok=true   file_count=6 truncated=False
+[第 2 轮] 模型请求工具
+  - scan_directory({"directory": "资料", "max_files": 200})
+    -> ok=false  FileNotFoundError: 目录不存在: 资料
+  - scan_directory({"directory": "images", "max_files": 200})
+    -> ok=true   file_count=1 truncated=False
+```
+
+第 2 轮模型一次提了两个调用：一个编出来的「资料」失败，一个猜中的 `images` 成功。
+失败信封没有打断循环，模型读到 `目录不存在: 资料` 后改用自己扫出来的目录名，
+第 3 轮才给出结论。这就是把异常转成信封、而不是让程序 Traceback 的意义。
+
+**为什么还需要 `max_steps`**：脱敏之后模型看不到真实目录名，会靠猜，
+猜错就重扫，天然有绕圈的可能。步数上限是最后一道闸，
+system prompt 里也提示了"不确定目录名时先扫 `.`，从 `relative_path` 里确认"。
+
 ## 测试
 
 ```powershell
 .\test.bat
 ```
 
-33 个用例，覆盖：
+45 个用例，覆盖：
 
 - 扫描：递归、目录不存在、误传文件、`max_files` 截断、恰好等于上限不误报、非法参数、复合后缀、扩展名边界
 - 注册中心：注册与执行、JSON 字符串参数、参数校验失败、未注册工具、重复注册、非法注册、Schema 导出、
@@ -141,3 +196,5 @@ python -m app.main --list-tools
 - 装配层：根目录与子目录扫描、`max_files` 透传、**路径越界拒绝**、参数范围、Schema 必填项、
   **错误消息不含本机绝对路径**
 - 执行层：多个 `tool_calls` 的顺序与 ID 对应、content 是 JSON 字符串、非法 JSON / 未知工具都变成失败消息
+- 循环层（用假 client，不消耗额度）：无工具调用时一步结束、assistant 的 `tool_calls` 原样保留且只含三个字段、
+  `tool_call_id` 配对、同一轮多个调用的顺序、第二次请求的消息序列、工具失败后循环继续、步数上限、空输入
