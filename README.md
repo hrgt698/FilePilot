@@ -1,7 +1,11 @@
 # FilePilot
 
-面向个人资料管理场景的智能 Agent。第一阶段（当前）：让 Agent 拥有"眼睛"——
-把文件系统状态转换成结构化数据，为后续 Tool Calling / Agent Loop 打基础。
+面向个人资料管理场景的智能 Agent。
+
+当前进度：
+
+- 第一阶段：File Scanner，把文件系统状态转换成结构化数据
+- 第二阶段（进行中）：Tool Registry，为 Tool Calling 准备通用注册与调用机制
 
 ## 目录结构
 
@@ -9,18 +13,28 @@
 FilePilot/
 ├── app/
 │   ├── __init__.py
-│   ├── main.py                 # CLI 入口
+│   ├── main.py                 # CLI 入口（含 --list-tools）
+│   ├── core/                   # 与业务无关的 Agent 基础设施
+│   │   ├── __init__.py
+│   │   ├── tool_registry.py    # 通用工具注册 / 调用机制
+│   │   └── tool_setup.py       # 把具体工具装配进 Registry
 │   └── tools/
 │       ├── __init__.py
 │       └── file_scanner.py     # 第一个 Agent 工具
 ├── tests/
-│   └── test_file_scanner.py
+│   ├── test_file_scanner.py
+│   ├── test_tool_registry.py
+│   └── test_tool_setup.py
+├── demo/
+│   └── boundary/               # 截图用的 12 个演示文件
 ├── workspace/
-│   ├── input/                  # 测试文件
+│   ├── input/                  # 工具唯一允许访问的根目录
 │   └── output/                 # 执行结果
 ├── scan.bat                    # 一键扫描（免 conda 激活）
 ├── test.bat                    # 一键跑测试
-├── .env
+├── pytest.ini                  # 只收集 tests/，避免误收集实验脚本
+├── .env.example                # 环境变量模板（复制为 .env 后填 key）
+├── .env                        # 本地密钥（已忽略，不入库）
 ├── .gitignore
 ├── requirements.txt
 └── README.md
@@ -33,57 +47,67 @@ conda create -n filepilot python=3.11 -y
 pip install -r requirements.txt
 ```
 
-本机已建好该环境。注意：如果你的 PowerShell 未执行过 `conda init powershell`，
+本机已建好该环境。如果你的 PowerShell 未执行过 `conda init powershell`，
 `conda activate filepilot` 会静默失效（`python` 仍指向 base）。直接用 `scan.bat` /
-`test.bat` 即可，它们内部写死了 `envs\filepilot\python.exe` 的绝对路径。
+`test.bat`，它们内部写死了 `envs\filepilot\python.exe` 的绝对路径。
 
 ## 使用
 
 ```powershell
 cd "<项目目录>"
 
-.\scan.bat                                  # 扫默认 workspace\input
-.\scan.bat "D:\待整理"                       # 扫指定目录
-.\scan.bat "D:\待整理" 500                   # 扫指定目录，最多返回 500 个文件
-.\test.bat                                  # 跑测试
+.\scan.bat                          # 扫默认 workspace\input
+.\scan.bat "D:\待整理" 500            # 扫指定目录，最多返回 500 个文件
+.\test.bat                          # 跑测试
 ```
-
-手动调用：
 
 ```powershell
-& "python" -m app.main "workspace\input" --max-files 200
+# 打印已注册工具的 JSON Schema（就是将来发给模型的那份说明书）
+python -m app.main --list-tools
 ```
 
-输出（示例）：
+## 分层设计
+
+`ToolRegistry` 不认识任何具体业务，只负责三件事：登记工具、导出 JSON Schema、按名称执行并校验参数。
+`tool_setup.py` 负责把 `scan_directory` 接进去，并在这里做业务侧的约束（路径边界、参数范围）。
+
+这样以后 FilePilot 从文件管理 Agent 变成代码审计 Agent，只需要替换 `tool_setup.py`，
+注册中心本身不用重写。
+
+参数用 Pydantic 模型定义，`model_json_schema()` 直接产出给模型看的说明书：
 
 ```json
 {
-    "file_count": 2,
-    "truncated": true,
-    "files": [
-        {
-            "name": "paper.pdf",
-            "relative_path": "docs/paper.pdf",
-            "extension": ".pdf",
-            "size_bytes": 102400,
-            "modified_at": "2026-12-01T10:00:00+08:00"
-        }
-    ]
+  "name": "scan_directory",
+  "description": "扫描 workspace 内指定目录，返回文件元数据列表……",
+  "parameters": {
+    "type": "object",
+    "properties": {
+      "directory": {"type": "string", "description": "相对 workspace 根目录的子目录路径……"},
+      "max_files": {"type": "integer", "default": 100, "minimum": 1, "maximum": 500}
+    },
+    "required": ["directory"]
+  }
 }
 ```
 
 ## 设计约定
 
-- **只读**：当前只读取文件元数据，不读内容、不移动、不删除、不重命名。
-- **相对路径**：输出 `relative_path` 而非绝对路径，避免在模型上下文中暴露本机完整路径；
-  后续文件操作由程序基于已授权的根目录拼接，提前为权限控制留空间。
-- **边界安全**：跳过符号链接，不越过传入目录的边界；根目录本身是符号链接时直接拒绝。
-- **资源控制**：`max_files`（默认 200）限制单次返回数量，触达上限立即停止遍历，
-  而不是扫完再切。`truncated` 表示结果可能不完整——模型看到它为 `true` 时，
-  应当选择继续翻页/缩小范围，而不是把当前结果当作全集。
+- **只读**：扫描工具只读取文件元数据，不读内容、不移动、不删除、不重命名。
+- **模型参数不可信**：进入 handler 之前先过 Pydantic 校验（`extra="forbid"`，多传字段直接报错），
+  再经过 `_resolve_within()` 的路径边界检查。绝对路径、含 `..` 的穿越路径、
+  经符号链接跳出去的路径一律拒绝。
+- **统一结果信封**：`execute()` 永远不抛异常。成功返回
+  `{"ok": true, "tool_name": ..., "result": ...}`，失败返回
+  `{"ok": false, "tool_name": ..., "error": ..., "message": ...}`。
+  覆盖四类失败：未注册的工具、arguments 不是合法 JSON、参数校验失败、handler 内部异常。
+  一次工具调用失败不会打断 Agent 循环，模型能读到错误并决定下一步。
+- **相对路径**：输出 `relative_path` 而非绝对路径，避免在模型上下文中暴露本机完整路径。
+- **边界安全**：`scan_directory` 跳过符号链接，不越过传入目录的边界。
+- **资源控制**：`max_files`（默认 100，上限 500）限制单次返回数量，触达上限立即停止遍历。
+  `truncated` 为 `true` 表示结果可能不完整，模型不应把它当作全集。
 - **`file_count` 语义**：本次返回的文件数量，**不等于**目录实际总文件数。
-- **复合后缀**：`get_extension` 会把 `.tar.gz`、`.tar.zst` 这类归档后缀完整识别，
-  而不是只取最后一段 `.gz`。
+- **复合后缀**：`get_extension` 会把 `.tar.gz`、`.tar.zst` 这类归档后缀完整识别。
 
 ## 测试
 
@@ -91,5 +115,9 @@ cd "<项目目录>"
 .\test.bat
 ```
 
-覆盖：正常递归扫描、目录不存在、误传文件、`max_files` 截断、恰好等于上限不误报、
-非法 `max_files`、复合后缀识别、扩展名边界（大小写 / 无扩展名 / 纯点文件 / 中间版本号）。
+26 个用例，覆盖：
+
+- 扫描：递归、目录不存在、误传文件、`max_files` 截断、恰好等于上限不误报、非法参数、复合后缀、扩展名边界
+- 注册中心：注册与执行、JSON 字符串参数、参数校验失败、未注册工具、重复注册、非法注册、Schema 导出、
+  以及**handler 抛异常时返回失败信封而不是抛出**
+- 装配层：根目录与子目录扫描、`max_files` 透传、**路径越界拒绝**、参数范围、Schema 必填项

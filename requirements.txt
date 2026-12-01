@@ -1,1 +1,4 @@
+pydantic>=2.7,<3
+openai>=1.40
+python-dotenv>=1.0
 pytest>=8.0.0
