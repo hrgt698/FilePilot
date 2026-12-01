@@ -142,6 +142,14 @@ python -m app.main --list-tools
 模型名固定 `deepseek-v4-flash`，key 从项目根的 `.env` 读取。
 模型名的合法取值只有 `deepseek-v4-flash` 与 `deepseek-v4-pro`，写成 `deepseek-flash` 会 400。
 
+跑闭环需要 `openai` 包，必须用装好 `requirements.txt` 的环境。
+如果 PATH 上的 `python` 是没装依赖的 base 环境，会直接报 `ModuleNotFoundError: No module named 'openai'`：
+
+```powershell
+$env:FILEPILOT_PYTHON = "C:\你的路径\envs\filepilot\python.exe"
+& $env:FILEPILOT_PYTHON scripts\ask_agent.py
+```
+
 `agent.py` 负责调度。一次 `run()` 的流程：
 
 1. 组装 `messages`：`system` + `user`
