@@ -5,15 +5,19 @@ Phase 1 只提供"记录"能力，不改变 Agent 与 Tool Runner 的行为。
 """
 
 from app.runtime.events import (
+    MAX_RECORDED_ERRORS,
     MAX_TEXT_LENGTH,
     OPTIONAL_FIELDS,
     REQUIRED_FIELDS,
     RUN_ID_PREFIX,
     SCHEMA_VERSION,
     AgentEvent,
+    EventDispatcher,
     EventFactory,
     EventType,
     EventValidationError,
+    FailureStage,
+    elapsed_ms,
     new_run_id,
     utc_now_iso,
 )
@@ -28,19 +32,23 @@ from app.runtime.trace import (
 
 __all__ = [
     "DEFAULT_RUNS_DIR",
+    "MAX_RECORDED_ERRORS",
     "MAX_TEXT_LENGTH",
     "OPTIONAL_FIELDS",
     "REQUIRED_FIELDS",
     "RUN_ID_PREFIX",
     "SCHEMA_VERSION",
     "AgentEvent",
+    "EventDispatcher",
     "EventFactory",
     "EventType",
     "EventValidationError",
+    "FailureStage",
     "TraceRecorder",
     "TraceRecorderClosedError",
     "TraceRecorderError",
     "TraceWriteError",
+    "elapsed_ms",
     "new_run_id",
     "utc_now_iso",
     "validate_run_id",

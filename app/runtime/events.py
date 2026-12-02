@@ -20,6 +20,7 @@ from __future__ import annotations
 import json
 import re
 import threading
+import time
 import uuid
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -51,6 +52,23 @@ class EventType(str, Enum):
     RUN_FAILED = "run_failed"
 
 
+class FailureStage(str, Enum):
+    """model_request_failed 的失败位置。
+
+    为什么必须分开：这三段的故障含义完全不同——
+    - request_preparation：本地就炸了（如工具 Schema 序列化失败），请求根本没发出去；
+    - provider_request：请求发出去了，对面报错（超时、限流、鉴权）；
+    - response_handling：拿到了响应，但结构不对（choices 为空、字段缺失）。
+
+    混成一个笼统的"模型请求失败"，排障时会误判成服务端问题，
+    看到 request_id 都没有还去催服务商。
+    """
+
+    REQUEST_PREPARATION = "request_preparation"
+    PROVIDER_REQUEST = "provider_request"
+    RESPONSE_HANDLING = "response_handling"
+
+
 # 必需字段：每个事件都有
 REQUIRED_FIELDS = (
     "schema_version",
@@ -62,7 +80,15 @@ REQUIRED_FIELDS = (
 )
 
 # 可选字段：白名单。不在表里的键一律拒绝
-TEXT_FIELDS = ("request_id", "tool_name", "tool_call_id", "status", "error_type")
+TEXT_FIELDS = (
+    "model",
+    "request_id",
+    "tool_name",
+    "tool_call_id",
+    "status",
+    "error_type",
+    "failure_stage",
+)
 INT_FIELDS = ("step", "duration_ms", "messages_count", "tools_count", "tool_calls_count")
 OPTIONAL_FIELDS = TEXT_FIELDS + INT_FIELDS
 
@@ -102,6 +128,7 @@ class AgentEvent:
     event_type: EventType
     timestamp: str
     step: int | None = None
+    model: str | None = None
     request_id: str | None = None
     tool_name: str | None = None
     tool_call_id: str | None = None
@@ -111,6 +138,7 @@ class AgentEvent:
     tools_count: int | None = None
     tool_calls_count: int | None = None
     error_type: str | None = None
+    failure_stage: str | None = None
 
     def to_dict(self) -> dict[str, Any]:
         """转成可以直接 json.dumps 的 dict，省略值为 None 的字段。"""
@@ -240,6 +268,15 @@ class EventFactory:
 
     @staticmethod
     def _validate_field(name: str, value: Any) -> Any:
+        if name == "failure_stage":
+            # 取值是封闭集合，不接受的写法在这里就拦住，不让脏值进日志
+            try:
+                return FailureStage(value).value
+            except ValueError as exc:
+                raise EventValidationError(
+                    f"未知 failure_stage: {value}"
+                ) from exc
+
         if name in TEXT_FIELDS:
             if not isinstance(value, str):
                 raise EventValidationError(f"{name} 必须是字符串")
@@ -258,3 +295,95 @@ class EventFactory:
         if value < 0:
             raise EventValidationError(f"{name} 不能为负数")
         return value
+
+
+def elapsed_ms(started_at: float) -> int:
+    """从 perf_counter() 的起点算到现在的毫秒数。
+
+    perf_counter 是单调时钟，不受系统时间被改的影响；负数只可能来自调用方传错起点，
+    这里夹到 0，避免把 -3ms 这种脏值写进日志。
+    """
+    return max(0, int(round((time.perf_counter() - started_at) * 1000)))
+
+
+# 最多保留多少条故障信息。日志坏掉时每个事件都会失败，
+# 不设上限会把内存和终端输出一起刷爆。
+MAX_RECORDED_ERRORS = 5
+
+
+class EventDispatcher:
+    """把「事件怎么造」和「事件给谁」绑在一起，并兜住回调的异常。
+
+    为什么需要这一层：
+    Agent 不该知道事件是写到 JSONL、打到控制台还是塞进内存列表——它只管发事件。
+    更重要的是 fail-open：日志是旁路，写日志失败绝不能把用户的任务搞崩。
+    所以回调抛任何异常都在这里被吃掉，只记账，然后继续。
+
+    errors 是一个"活的"列表，外部可以随时读；Agent 通过它把"日志不完整"
+    如实报给 CLI，而不是假装记录成功。
+    """
+
+    def __init__(
+        self,
+        factory: EventFactory,
+        callback: Callable[[AgentEvent], None] | None = None,
+    ) -> None:
+        self._factory = factory
+        self._callback = callback
+        self._errors: list[str] = []
+        self._failure_count = 0
+
+    @property
+    def run_id(self) -> str:
+        return self._factory.run_id
+
+    @property
+    def enabled(self) -> bool:
+        """没有回调时不产生任何事件——没开日志的运行连序列号都不该被消耗。"""
+        return self._callback is not None
+
+    @property
+    def emitted_count(self) -> int:
+        return self._factory.emitted_count
+
+    @property
+    def errors(self) -> list[str]:
+        return self._errors
+
+    @property
+    def failure_count(self) -> int:
+        """失败事件总数，包含因为上限没被记下来的那些。"""
+        return self._failure_count
+
+    def emit(self, event_type: EventType | str, **fields: Any) -> AgentEvent | None:
+        """构造并投递一条事件。回调失败时返回 None，不抛异常。
+
+        fields 里值为 None 的键会被丢掉：可选字段没值就不该出现在日志里，
+        这比让 EventFactory 逐个拒绝 None 更省事。
+        """
+        if self._callback is None:
+            return None
+
+        payload = {name: value for name, value in fields.items() if value is not None}
+        # 直接 f-string 一个 str 枚举会打出 "EventType.RUN_STARTED"，日志里要看得懂的字面量
+        label = getattr(event_type, "value", event_type)
+
+        try:
+            event = self._factory.make(event_type, **payload)
+        except EventValidationError as exc:
+            # 事件字段写错是代码缺陷，但不该让业务停在半路
+            self._note(f"事件构造失败({label}): {exc}")
+            return None
+
+        try:
+            self._callback(event)
+        except Exception as exc:  # noqa: BLE001 - fail-open：任何写入故障都不能上抛
+            self._note(f"事件写入失败({label}): {type(exc).__name__}")
+            return None
+
+        return event
+
+    def _note(self, message: str) -> None:
+        self._failure_count += 1
+        if len(self._errors) < MAX_RECORDED_ERRORS:
+            self._errors.append(message)
