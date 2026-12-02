@@ -238,3 +238,36 @@ def test_registry_binds_custom_root(tmp_path):
     assert envelope["result"]["file_count"] == 1
 
 
+# ---------- 分页透传 ----------
+
+
+def test_offset_reaches_tool(workspace):
+    registry = build_registry(workspace)
+
+    first = scan(registry, directory=".", max_files=2, offset=0)
+    second = scan(registry, directory=".", max_files=2, offset=first["result"]["next_offset"])
+
+    assert first["result"]["next_offset"] == 2
+    assert second["result"]["offset"] == 2
+    assert {f["name"] for f in first["result"]["files"]} != {
+        f["name"] for f in second["result"]["files"]
+    }
+
+
+def test_negative_offset_is_an_envelope(workspace):
+    envelope = scan(build_registry(workspace), directory=".", offset=-1)
+
+    assert envelope["ok"] is False
+    assert envelope["error"] == "ToolArgumentsError"
+    assert "offset" in envelope["message"]
+
+
+def test_schema_exposes_offset():
+    registry = build_registry("workspace/input")
+    schema = registry.to_openai_tools()[0]["function"]["parameters"]
+
+    assert schema["properties"]["offset"]["default"] == 0
+    assert schema["properties"]["offset"]["minimum"] == 0
+
+
+

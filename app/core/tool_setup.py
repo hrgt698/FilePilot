@@ -78,6 +78,14 @@ class ScanDirectoryArgs(BaseModel):
         le=500,
         description="最多返回多少个文件，避免一次把目录全量塞进模型上下文",
     )
+    offset: int = Field(
+        default=0,
+        ge=0,
+        description=(
+            "从第几个文件开始返回，用于分页。首次查询传 0；"
+            "后续页传上一页返回的 next_offset"
+        ),
+    )
 
 
 class ListDirectoriesArgs(BaseModel):
@@ -130,10 +138,12 @@ def build_registry(workspace_root: str | Path = DEFAULT_WORKSPACE) -> ToolRegist
     root = Path(workspace_root)
     registry = ToolRegistry()
 
-    def handle_scan_directory(directory: str, max_files: int) -> dict[str, Any]:
+    def handle_scan_directory(
+        directory: str, max_files: int, offset: int = 0
+    ) -> dict[str, Any]:
         with _sanitized_errors(directory):
             target = _resolve_within(root, directory)
-            return scan_directory(str(target), max_files=max_files)
+            return scan_directory(str(target), max_files=max_files, offset=offset)
 
     def handle_list_directories(
         directory: str = ".", max_directories: int = DEFAULT_MAX_DIRECTORIES
@@ -153,10 +163,12 @@ def build_registry(workspace_root: str | Path = DEFAULT_WORKSPACE) -> ToolRegist
             "递归扫描 workspace 内指定目录，返回文件元数据列表"
             "（文件名、相对路径、扩展名、大小、修改时间）。"
             "只读操作，不会读取文件内容，也不会移动或删除文件。"
-            "返回结果中的 truncated 为 true 时，说明结果被截断。"
+            "支持分页：offset 指定起点，max_files 指定每页条数，"
+            "返回的 next_offset 为 null 才表示已经取到最后一页。"
             "对于整个工作区的文件数量统计、全局文件大小排序和文件类型统计，"
-            "直接扫描根目录 '.' 即可。"
-            "该操作已经包含全部子目录，不需要重复扫描子目录。"
+            "直接扫描根目录 '.' 即可；该操作已经包含全部子目录，不需要重复扫描子目录。"
+            "如果返回 truncated=true，说明后面还有数据，"
+            "不得把这一页描述成完整统计结果，可继续用 next_offset 取下一页。"
         ),
         args_model=ScanDirectoryArgs,
         handler=handle_scan_directory,
