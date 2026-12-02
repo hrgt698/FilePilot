@@ -694,19 +694,27 @@ def test_registry_exception_emits_tool_failed_then_reraises():
 # ---------- 失败收尾 ----------
 
 
-def test_max_steps_exhaustion_emits_run_failed():
+def test_max_steps_exhaustion_emits_run_stopped():
     collector = Collector()
     script = [_tool_round((f"call_{i}", "tool_0", "{}")) for i in range(3)]
     agent, _ = _run(script, max_steps=2, on_event=collector)
 
+    # 仍然是 AgentLoopError 的子类，既有捕获逻辑不用改
     with pytest.raises(AgentLoopError, match="超过最大步数 2"):
         agent.run("一直扫")
 
-    assert collector.types[-1] == "run_failed"
-    failed = collector.events[-1]
-    assert failed.error_type == "AgentLoopError"
-    assert failed.status == "error"
+    # Phase 4：预算耗尽属于"主动停止"，不是"失败"
+    assert collector.types[-1] == "run_stopped"
+    stopped = collector.events[-1]
+    assert stopped.error_type is None
+    assert stopped.status == "stopped"
+    assert stopped.stop_reason == "step_budget_exhausted"
+    assert stopped.steps_used == 2
+    assert stopped.max_steps == 2
+    # 最后一轮的工具调用没有后续模型请求可以消费，一个都不能执行
+    assert collector.types.count("tool_started") == 1
     assert "run_completed" not in collector.types
+    assert "run_failed" not in collector.types
 
 
 def test_empty_answer_emits_run_failed():
@@ -891,6 +899,7 @@ def test_event_payloads_stay_within_whitelist():
         "schema_version", "event_id", "run_id", "sequence", "event_type", "timestamp",
         "step", "model", "request_id", "tool_name", "tool_call_id", "status",
         "duration_ms", "messages_count", "tools_count", "tool_calls_count", "error_type",
+        "max_steps", "max_tool_calls",
     }
     for event in collector.events:
         assert set(event.to_dict()) <= allowed
@@ -960,9 +969,11 @@ def _load_cli():
 
 
 def test_report_run_without_trace_reports_unspecified_counts(capsys):
+    """没有 summary 时（例如 Agent 还没跑）如实说"未统计"，不编 0。"""
     cli = _load_cli()
     stub_agent = SimpleNamespace(
         last_run_id="run_20261202T000000-abcdef12",
+        last_summary=None,
         event_error_count=0,
         event_errors=[],
     )
@@ -970,9 +981,12 @@ def test_report_run_without_trace_reports_unspecified_counts(capsys):
     cli.report_run(stub_agent, None, None)
 
     output = capsys.readouterr().out
+    assert "--- Agent Runtime ---" in output
+    assert "Status: completed" in output
+    assert "Stop Reason: -" in output
     assert "Trace: disabled" in output
-    assert "模型请求次数：未统计" in output
-    assert "工具调用次数：未统计" in output
-    # 关闭轨迹时不能编一个 0 出来冒充统计
-    assert "模型请求: 0 次" not in output
-    assert "trace: 已关闭" not in output
+    assert "Steps: 未统计" in output
+    assert "Tool Calls: 未统计" in output
+    assert "Warnings:" in output
+    # 没有账目时不能编一个 0 出来冒充统计
+    assert "Steps: 0 /" not in output

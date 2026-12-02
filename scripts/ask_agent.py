@@ -10,7 +10,6 @@
 import argparse
 import json
 import sys
-from collections import Counter
 from pathlib import Path
 
 # 脚本在子目录里，sys.path[0] 是 scripts/ 而非项目根，手动补上才能 import app
@@ -22,6 +21,8 @@ from app.core.tool_setup import (  # noqa: E402
     build_registry,
     workspace_label,
 )
+from app.runtime.budget import DEFAULT_MAX_TOOL_CALLS  # noqa: E402
+from app.runtime.exceptions import AgentStopError  # noqa: E402
 from app.runtime.trace import DEFAULT_RUNS_DIR, TraceRecorder  # noqa: E402
 
 
@@ -85,59 +86,96 @@ def summarize(envelope: dict) -> str:
     return "ok=true   " + json.dumps(result, ensure_ascii=False)[:120]
 
 
-def count_events(path: Path) -> Counter:
-    """数一数日志里各类事件有多少条。
+# 退出码约定。单独抽成函数，是因为它是脚本对外的接口，
+# 需要被测试单独断言，而不是埋在一串 if 里。
+EXIT_COMPLETED = 0
+EXIT_FAILED = 1
+EXIT_USAGE = 2
+EXIT_STOPPED = 3
 
-    统计口径直接从落盘的事件读，而不是去翻 AgentResult：
-    日志是唯一事实来源，任务失败没有 AgentResult 时也能给出真实次数。
-    坏行跳过——宁可少数一条，也不让统计把结果页搞崩。
+
+def exit_code_for(failure: Exception | None) -> int:
+    """运行结果 → 进程退出码。
+
+    2 留给 argparse 的参数错误（它自己会用），
+    这里不复用，避免"参数写错"和"预算耗尽"在 CI 里被看成同一件事。
     """
-    counts: Counter = Counter()
-    try:
-        lines = path.read_text(encoding="utf-8").splitlines()
-    except OSError:
-        return counts
-
-    for line in lines:
-        if not line.strip():
-            continue
-        try:
-            counts[json.loads(line)["event_type"]] += 1
-        except (json.JSONDecodeError, KeyError, TypeError):
-            continue
-    return counts
+    if failure is None:
+        return EXIT_COMPLETED
+    if isinstance(failure, AgentStopError):
+        return EXIT_STOPPED
+    return EXIT_FAILED
 
 
-def report_run(agent: Agent, recorder: TraceRecorder | None, failure: Exception | None) -> None:
-    """运行结束后一块固定格式的报告：状态、run_id、日志路径、次数。"""
-    print("--- 运行轨迹 ---")
-    print(f"状态: {'completed' if failure is None else 'failed'}")
+# 停止原因到"人话"的映射。放在 CLI 而不是 StopReason 里：
+# 枚举要被写进 JSONL，文案只服务于终端，不该混在一起。
+STOP_REASON_WARNINGS = {
+    "step_budget_exhausted": "任务因步数预算耗尽而停止，当前结果不保证完整。",
+    "tool_budget_exhausted": "任务因工具调用预算耗尽而停止，当前结果不保证完整。",
+    "timeout": "任务因运行超时被停止，当前结果不保证完整。",
+}
 
-    run_id = agent.last_run_id
-    print(f"run_id: {run_id or '(未产生)'}")
+
+def report_run(
+    agent: Agent,
+    recorder: TraceRecorder | None,
+    failure: Exception | None = None,
+) -> None:
+    """跑完之后一块固定格式的运行报告。
+
+    数据源是 agent.last_summary（controller 写的运行账簿），不再是日志计数：
+    - stopped 也有完整账目，不用猜；
+    - 关掉轨迹（--no-trace）时同样是真实数字，不是"未统计"。
+    只有 summary 缺席（比如 Agent 还没跑、或测试替身）时才退回"未统计"。
+    """
+    summary = getattr(agent, "last_summary", None)
+    run_id = getattr(agent, "last_run_id", None)
+
+    if summary is not None:
+        status = summary.status
+        stop_reason = summary.stop_reason
+    else:
+        status = "failed" if failure is not None else "completed"
+        stop_reason = getattr(failure, "reason_value", None)
+
+    print("--- Agent Runtime ---")
+    print(f"Status: {status}")
+    print(f"Run ID: {run_id or '(未产生)'}")
+    print(f"Stop Reason: {stop_reason or '-'}")
+
+    if summary is not None:
+        print(f"Steps: {summary.steps_used} / {summary.max_steps}")
+        print(f"Tool Calls: {summary.tool_calls_used} / {summary.max_tool_calls}")
+        print(f"Tool Calls Completed: {summary.tool_calls_completed}")
+        print(f"Elapsed: {summary.elapsed_seconds:.1f}s")
+    else:
+        print("Steps: 未统计")
+        print("Tool Calls: 未统计")
+        print("Tool Calls Completed: 未统计")
+        print("Elapsed: 未统计")
 
     if recorder is None:
-        # 关闭轨迹时没有落盘可读，次数就是真的"没统计"，不能拿 0 充数
         print("Trace: disabled")
-        print("模型请求次数：未统计")
-        print("工具调用次数：未统计")
     elif run_id:
-        path = recorder.path_for(run_id)
-        counts = count_events(path)
-        print(f"trace: {path}")
-        print(f"模型请求: {counts.get('model_request_started', 0)} 次")
-        print(f"工具调用: {counts.get('tool_started', 0)} 次")
-        print(f"事件总数: {sum(counts.values())} 条")
+        print(f"Trace: {recorder.path_for(run_id)}")
 
-    if failure is not None:
-        print(f"错误: {type(failure).__name__}: {failure}")
-
-    if agent.event_error_count:
+    warnings = list(summary.warnings) if summary is not None else []
+    # 停止原因排在最前面：用户最先想知道的是"为什么停了"
+    if stop_reason in STOP_REASON_WARNINGS:
+        warnings.insert(0, STOP_REASON_WARNINGS[stop_reason])
+    if failure is not None and not isinstance(failure, AgentStopError):
+        warnings.append(f"错误: {type(failure).__name__}: {failure}")
+    if getattr(agent, "event_error_count", 0):
         # 日志坏了不能装作没事：业务照跑，但统计一定是残缺的
-        print()
-        print(f"警告: 轨迹不完整，{agent.event_error_count} 条事件未能写入。")
-        for message in agent.event_errors:
+        warnings.append(f"轨迹不完整，{agent.event_error_count} 条事件未能写入。")
+        warnings.extend(f"  {message}" for message in agent.event_errors)
+
+    print("Warnings:")
+    if warnings:
+        for message in warnings:
             print(f"  - {message}")
+    else:
+        print("  (无)")
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -158,7 +196,26 @@ def build_parser() -> argparse.ArgumentParser:
         "--max-steps",
         type=int,
         default=MAX_STEPS,
-        help=f"循环步数上限（默认 {MAX_STEPS}）",
+        help=(
+            f"循环步数上限（默认 {MAX_STEPS}）；"
+            "最后一轮若仍请求工具，将因没有后续模型请求而停止"
+        ),
+    )
+    parser.add_argument(
+        "--max-tool-calls",
+        type=int,
+        default=DEFAULT_MAX_TOOL_CALLS,
+        help=f"工具调用总次数上限（默认 {DEFAULT_MAX_TOOL_CALLS}）",
+    )
+    parser.add_argument(
+        "--timeout",
+        type=float,
+        default=None,
+        help=(
+            "整体运行时间上限，秒（默认不限）。协作式超时：只在检查点（发请求前、"
+            "每个工具开始前）判断是否到点，并把剩余时间作为单次请求超时传给 SDK；"
+            "不会打断已经在跑的工具"
+        ),
     )
     parser.add_argument(
         "--runs-dir",
@@ -190,6 +247,8 @@ def main() -> None:
         build_registry(args.workspace),
         system_prompt=build_system_prompt(args.workspace),
         max_steps=args.max_steps,
+        max_tool_calls=args.max_tool_calls,
+        timeout_seconds=args.timeout,
         on_event=recorder.emit if recorder is not None else None,
     )
 
@@ -197,7 +256,9 @@ def main() -> None:
     failure: Exception | None = None
     try:
         result = agent.run(question)
-    except Exception as exc:  # noqa: BLE001 - 失败也要把轨迹报告打出来
+    except Exception as exc:  # noqa: BLE001 - 失败也要把运行报告打出来
+        # AgentStopError 也是 Exception：这里统一接住，报告照打，
+        # 退出码在下面按类型区分，避免"预算耗尽"被当成"跑挂了"
         failure = exc
     finally:
         if recorder is not None:
@@ -220,8 +281,8 @@ def main() -> None:
 
     report_run(agent, recorder, failure)
 
-    if failure is not None:
-        raise SystemExit(1)
+    # 0 完成 / 1 失败 / 3 主动停止；2 是 argparse 的参数错误，这里不占用
+    raise SystemExit(exit_code_for(failure))
 
 
 if __name__ == "__main__":

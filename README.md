@@ -9,6 +9,8 @@
 - 第三阶段：Agent Loop，模型自行决定调哪个工具，结果回填后继续推理直到给出结论
 - 当前补充：`list_directories` 探查目录结构、`scan_directory` 的 `offset` 分页、
   `analyze_directory` 由 Python 完成聚合统计
+- Runtime Harness：AgentEvent 事件流 + JSONL 运行轨迹 + 运行预算（步数 / 工具次数 / 时间）
+  与主动停止（`run_stopped`），详见「Agent Runtime」一节
 
 ## 目录结构
 
@@ -24,8 +26,15 @@ FilePilot/
 │   │   ├── __init__.py
 │   │   ├── llm_client.py       # DeepSeek 客户端（OpenAI 兼容接口）
 │   │   ├── tool_registry.py    # 通用工具注册 / 调用 / 结果信封
-│   │   ├── tool_runner.py      # 把 tool_calls 逐个执行成 role="tool" 消息
+│   │   ├── tool_runner.py      # 把 tool_calls 逐个执行成 role="tool" 消息（含准入检查点）
 │   │   └── tool_setup.py       # 把具体工具装配进 Registry（含路径边界与错误脱敏）
+│   ├── runtime/                # 运行控制层：事件、轨迹、预算、停止语义
+│   │   ├── __init__.py         # 对外统一导出
+│   │   ├── events.py           # AgentEvent / EventFactory / EventDispatcher / 字段白名单
+│   │   ├── trace.py            # TraceRecorder：一次 run 一个 JSONL，逐行 flush
+│   │   ├── budget.py           # RunLimits / RunBudget：步数、工具次数、timeout
+│   │   ├── controller.py       # RunController：三个检查点、重复检测、RunSummary
+│   │   └── exceptions.py       # AgentLoopError / StopReason / AgentStopError
 │   └── tools/
 │       ├── __init__.py
 │       ├── file_scanner.py     # 遍历 + 元数据 + 分页（validate_root / iter_file_entries 是共用底座）
@@ -33,7 +42,7 @@ FilePilot/
 │       └── dir_lister.py       # 只列直接子目录，不递归
 ├── scripts/
 │   ├── probe_tool_call.py      # 只验证"模型会不会请求工具"，不执行
-│   └── ask_agent.py            # 跑完整闭环，打印每一轮的工具调用与回执
+│   └── ask_agent.py            # 跑完整闭环，打印每轮工具调用与 Agent Runtime 报告
 ├── tests/
 │   ├── test_file_scanner.py
 │   ├── test_dir_lister.py
@@ -41,7 +50,12 @@ FilePilot/
 │   ├── test_tool_registry.py
 │   ├── test_tool_setup.py
 │   ├── test_tool_runner.py
-│   └── test_agent.py           # 用假 client 离线测试循环，不消耗额度
+│   ├── test_agent.py           # 用假 client 离线测试循环，不消耗额度
+│   ├── test_trace.py           # JSONL 轨迹：格式、flush、并发、坏 run_id
+│   ├── test_agent_events.py    # 事件流顺序 / failure_stage / 事件故障不影响业务
+│   ├── test_budget.py          # 预算与假时钟
+│   ├── test_controller.py      # 检查点顺序、重复检测、RunSummary
+│   └── test_agent_runtime.py   # 接入后的三种状态、预算边界、退出码
 ├── demo/
 │   ├── boundary/               # 截图用的 12 个演示文件
 │   └── sample_workspace/       # 多分类演示资料库（4 类 8 个文件）
@@ -49,6 +63,7 @@ FilePilot/
 │       ├── papers/             # 2 个 .pdf
 │       ├── projects/           # .md / .py / .txt
 │       └── reports/            # .docx / .xlsx
+├── runs/                       # 运行轨迹 JSONL，每次任务一个文件（已忽略，不入库）
 ├── workspace/
 │   ├── input/                  # 工具默认访问的根目录
 │   └── output/                 # 执行结果
@@ -100,6 +115,9 @@ cd <项目目录>
 .\ask.bat --workspace demo\sample_workspace "帮我分析整个资料库"
 .\ask.bat --workspace D:\我的资料 "统计文件数量"
 .\ask.bat --workspace demo\large_workspace "这个资料库一共有多少个文件？"
+
+# 收紧运行预算：最多 4 步、最多 6 次工具调用、60 秒内没跑完就停
+.\ask.bat --workspace demo\sample_workspace --max-steps 4 --max-tool-calls 6 --timeout 60 "帮我分析整个资料库"
 ```
 
 也可以直接用 `python scripts\ask_agent.py --workspace ... "..."`，参数完全一致。
@@ -287,6 +305,204 @@ $env:FILEPILOT_PYTHON = "C:\你的路径\envs\filepilot\python.exe"
 每一步的依据都来自上一步的真实返回，而不是模型的想象。
 这就从"猜对为止"变成了"看到再决定"，而且不再重复扫描子目录。
 
+## Agent Runtime：预算、停止与运行轨迹
+
+前面的 Agent Loop 只保证"能跑完"，不保证"跑得住"。模型会猜目录、会重复扫同一处、
+会一次提出五个工具调用，也可能在某次请求上卡住。这一层解决的就是这件事：
+**给每次运行一份账本，到点就停，并且停得有据可查。**
+
+### 三个模块的分工
+
+```
+Agent.run()
+  └── RunController  ←── RunLimits(max_steps, max_tool_calls, timeout_seconds)
+        ├── before_model_request(step)   发请求前：还有没有步数 / 还有没有时间
+        ├── before_tool_batch(count)     一整批工具：额度够不够（只查不扣）
+        └── before_tool_call(name, args) 单个工具执行前：扣额度 + 重复检测
+              └── 抛 AgentStopError(StopReason) → run_stopped
+
+RunController ──事件──> EventDispatcher ──> TraceRecorder ──> runs/run_xxx.jsonl
+             └──快照──> RunSummary ──> agent.last_summary ──> CLI 报告
+```
+
+- `budget.py`：纯算术。`RunLimits` 是三条硬边界，`RunBudget` 只回答"还能不能"，
+  不抛异常、不认识事件。时钟可注入（`clock=`），所以超时能用假时钟写成确定性测试：
+  `Agent(..., clock=fake_clock)` 会把它透传给每次 `run()` 新建的 controller；
+  不传则用 `RunController` 默认的 `time.monotonic`，生产路径上没有第二份默认值。
+- `controller.py`：策略层。决定"不能"时该抛什么、记什么、摘要长什么样。
+- `exceptions.py`：`AgentLoopError`（结构性失败）、`StopReason`（封闭枚举）、
+  `AgentStopError`（继承 `AgentLoopError`，所以既有 `except AgentLoopError` 照样接得住）。
+
+依赖方向是单向的：`runtime` 不 import `agent`。`AgentLoopError` 的唯一定义就在
+`runtime/exceptions.py`，`agent.py` 只做 re-export，避免"runtime 要继承 agent 里的类、
+agent 又要 import runtime"的循环。
+
+### 三个参数的含义
+
+| 参数 | 默认 | 管什么 | 计数口径 |
+|---|---|---|---|
+| `max_steps` | 6 | 模型请求次数（也是循环轮数） | 每次请求前 +1，用满即 `step_budget_exhausted` |
+| `max_tool_calls` | 20 | 工具**执行**总次数 | 每个工具真正开始前 +1，用满即 `tool_budget_exhausted` |
+| `timeout_seconds` | `None`（不限） | 整次运行的墙上时间 | 到达 deadline 即 `timeout` |
+
+三条边界各自回答一个问题：模型会不会无限自问自答、工具会不会被反复刷、
+一次运行会不会挂到天荒地老。
+
+**检查顺序固定为 timeout → step budget → tool budget**。同一时刻两条预算同时到线时，
+停止原因必须是确定的，否则同一份代码在不同机器上会报出不同的 reason，日志就没法比较。
+
+### 预算统计口径：准入才扣，执行才算
+
+一条容易写错、写错了还看不出来的规则：
+
+- **`tool_calls_used`**：已经**获得执行许可**的工具数。在 `TOOL_STARTED` 之前扣。
+- **`tool_calls_completed`**：执行**生命周期已结束**的工具数，成功和失败都算，在 `finally` 里 +1。
+
+于是理想情况下 `used == completed`；批次中途超时或工具抛异常时，
+`used` 只包含真正启动过的那些，绝不会把"没跑的工具"算成"已使用"。
+
+批次入口 `before_tool_batch()` **只查不扣**：如果它在入口就把整批额度扣掉，
+中途超时时 CLI 上的 `10 / 10` 就是假的——那 10 次里有几次根本没发生。
+
+### 多工具调用：All-or-Nothing
+
+模型一次返回 3 个 `tool_calls`，但只剩 2 次额度时，**整批拒绝**，一个都不执行：
+
+```
+工具调用预算耗尽（剩余 2 次），本批次需要 3 次，整批未执行，已停止
+```
+
+不选"执行前 2 个"的理由：`tool_calls` 是模型**一组**请求，只回一半结果，
+它会以为剩下那个也做了；等到接入 `move_file` / `delete_file` 这类写操作，
+"做了一半"比"什么都没做"更难收拾。代价是额度很小时可能一步都跑不了（`0 / 1`），
+这是刻意的取舍。
+
+**最后一轮的特殊守卫**：`max_steps` 用满的那一轮如果模型还在请求工具，
+这批工具的结果永远没有下一次模型请求来消费。所以 `before_tool_batch()` 里
+`remaining_steps == 0` 直接停止，一个工具都不执行——只读工具白跑一次无所谓，
+写操作就是"产生了副作用、却没人看结果"。
+
+`before_tool_call()` 必须在 `TOOL_STARTED` 事件之前：放在之后，一旦被拒，
+日志里就会留下"有 started 没 ended"的悬空记录。
+
+### 三种运行状态
+
+| 状态 | 事件 | 触发条件 | 退出码 |
+|---|---|---|---|
+| `completed` | `run_completed` | 模型给出了最终文本回答 | 0 |
+| `failed` | `run_failed` | 意外异常：API 报错、空回答、输入为空 | 1 |
+| `stopped` | `run_stopped` | 预算或时间到点，`AgentStopError` | 3 |
+
+`argparse` 的参数错误固定退出码 **2**，不与其他情况复用——CI 里"参数写错"和
+"预算耗尽"必须是两件事。
+
+`KeyboardInterrupt` / `SystemExit` 不是业务失败：它们仍然先记一条 `run_failed`
+再原样向上抛（`_request()` 只捕 `Exception`，不捕 `BaseException`），
+不会被包装成可重试的请求错误。
+
+`stopped` 时不产生虚假的最终回答，`AgentResult` 也不会被伪造——停止就是停止，
+调用方拿到的是一次异常，外加一份 `agent.last_summary`。
+
+### 超时是协作式的
+
+`timeout_seconds` 不靠 `signal` 或线程强杀，而是在**检查点**判断：
+
+1. 每次模型请求前（`before_model_request`）
+2. 模型请求**返回之后**（`check_deadline`，写在 `model_request_completed` 事件之后）
+3. 每批工具前、每个工具开始前（`before_tool_batch` / `before_tool_call`）
+4. 发请求时把**剩余时间**作为单次请求的 `timeout` 参数交给 SDK
+   （`timeout=None` 时不传这个参数，保持 SDK 默认行为）
+
+第 2 条是补上去的：只在前三类检查点判断的话，最后一次请求哪怕跑了 90 秒
+（预算 60），只要它返回的是文本，流程就会以 `completed` 收尾——时间预算对最后一步
+等于不存在。现在的语义是：请求发出去、结果拿到、`model_request_completed` 记完，
+再复查一次截止时间；到点就停，事件顺序是
+`model_request_completed → run_stopped`，不会返回 `AgentResult`。
+
+请求被 SDK 主动中断（`APITimeoutError`）时走的是另一条路径，而且**请求的生命周期必须闭合**：
+
+| 情形 | 事件顺序 |
+|---|---|
+| 请求开始前就到点 | `run_started → run_stopped`（不发 started，也不发 failed） |
+| SDK 中断请求（已到点） | `run_started → model_request_started → model_request_failed → run_stopped` |
+| 请求正常返回但已到点 | `run_started → model_request_started → model_request_completed → run_stopped` |
+| 普通接口异常（未到点） | `run_started → model_request_started → model_request_failed → run_failed` |
+
+关键点：**失败归因在 `Agent.run()` 里一次性决定，不在 `_request()` 里**。
+如果 `_request()` 自己抛 `AgentStopError`，那条 `model_request_failed` 就没人发了，
+日志里会留下"`started` 之后直接 `run_stopped`"的半截记录。所以 `_request()` 只负责
+把异常包成 `_RequestStageError`，由上层先记 `failed`（`failure_stage=provider_request`、
+原始 `error_type`、真实 `duration_ms`），再判断是否到点：到点则改抛
+`AgentStopError(TIMEOUT)`，否则原样抛原始异常。
+
+一次真实的 SDK 超时（`--timeout 0.05`）：
+
+```
+1  run_started
+2  model_request_started
+3  model_request_failed   error  provider_request  APITimeoutError  1844ms
+4  run_stopped            stopped                                    timeout
+```
+
+所以一次卡死的 HTTP 连接活不过整次运行的时间预算，但**已经在跑的工具不会被打断**：
+一个耗时 30 秒的本地扫描，在 `--timeout 5` 下仍然会跑完，只是它结束之后
+不会再有下一个动作。要让工具本身可中断，得在工具内部实现取消，那是下一步的事。
+
+如果 SDK 侧超时发生在截止时刻之后，会被归类为 `timeout` 而不是 `run_failed`：
+时间预算到点是"我们决定停"，不是"接口挂了"。
+
+### 重复调用检测
+
+判定键是**工具名 + 归一化参数**：JSON 解析后按 key 排序重新序列化，
+所以 `{"a":1,"b":2}` 与 `{ "b" : 2, "a" : 1 }` 算同一次调用；非法 JSON 原样入键，不让检测崩掉。
+
+第一版**只告警不拦截**：`repeat_count >= 2` 时该次 `tool_started` 事件带上
+`repeat_count`，`RunSummary.repeat_count` 累计次数，`warnings` 里留一条说明
+（最多 10 条，防止刷屏；计数不截断）。重复有时是模型在自我纠正，
+直接拒绝会让它彻底失去纠错机会。
+
+### 运行轨迹 JSONL
+
+一次 `run()` 一个文件：`runs/run_20261202T092130-f54709ee.jsonl`，
+文件名里的 `run_id` 与事件、摘要、CLI 报告完全一致。UTF-8、`ensure_ascii=False`、
+逐行写 + `flush()`，进程被打断也留得下已经发生的事。
+
+```json
+{"sequence": 4, "event_type": "run_stopped", "status": "stopped",
+ "stop_reason": "tool_budget_exhausted", "step": 1, "duration_ms": 1103,
+ "steps_used": 1, "tool_calls_used": 0, "max_steps": 6, "max_tool_calls": 1}
+```
+
+- `sequence` 在一个 run 内连续递增，中途不会缺号，可直接用来还原顺序；
+- 字段走白名单校验，`stop_reason` 只认 `StopReason` 的三个值，写错直接抛
+  `EventValidationError`，不让脏值进日志；
+- 事件写入是 **fail-open**：轨迹坏了业务照跑，错误记在 `agent.event_errors` 里，
+  CLI 会在 `Warnings` 里明说"轨迹不完整"；
+- 日志里只有计数和名字，不含 `messages`、tools schema、绝对路径。
+
+`runs/` 已加入 `.gitignore`。`--no-trace` 可以整体关掉写盘，但运行报告照样有数据：
+它的数据源是 `agent.last_summary`，不是去数日志。
+
+### CLI 报告
+
+```
+--- Agent Runtime ---
+Status: stopped
+Run ID: run_20261202T092130-f54709ee
+Stop Reason: tool_budget_exhausted
+Steps: 1 / 6
+Tool Calls: 0 / 1
+Tool Calls Completed: 0
+Elapsed: 1.1s
+Trace: runs\run_20261202T092130-f54709ee.jsonl
+Warnings:
+  - 任务因工具调用预算耗尽而停止，当前结果不保证完整。
+```
+
+`Status` / `Stop Reason` / `Steps` / `Tool Calls` 全部来自 `RunSummary`，
+所以 `completed`、`failed`、`stopped` 三种结局都有同一份格式的报告，
+不会出现"失败了就什么都不打印"的情况。
+
 ## 演示资料库与压力测试
 
 `demo/sample_workspace` 是给 Agent 用的真实场景，4 个分类、8 个文件。
@@ -459,7 +675,7 @@ scan_directory(directory=".", max_files=100, offset=900) -> next_offset=null
 .\test.bat
 ```
 
-128 个用例（另有 2 个在 Windows 上因无法创建符号链接而自动跳过），覆盖：
+306 个用例（另有 2 个在 Windows 上因无法创建符号链接而自动跳过），覆盖：
 
 - 扫描：递归、目录不存在、误传文件、`max_files` 截断、恰好等于上限不误报、非法参数、复合后缀、扩展名边界
 - 分页：首页 `next_offset`、末页 `null`、**1000 文件 10 页遍历无重复无遗漏**、跨页顺序稳定、
@@ -478,4 +694,17 @@ scan_directory(directory=".", max_files=100, offset=900) -> next_offset=null
 - 循环层（用假 client，不消耗额度）：无工具调用时一步结束、assistant 的 `tool_calls` 原样保留且只含三个字段、
   `tool_call_id` 配对、同一轮多个调用的顺序、第二次请求的消息序列、工具失败后循环继续、
   **先探查目录再扫描的完整链路**、步数上限、空输入
+- 轨迹层：JSONL 逐行格式、`ensure_ascii=False`、写后立即可读、`close()` 后拒写、
+  坏 `run_id` 拒绝建文件、并发写不串行
+- 事件层：完整事件顺序、`sequence` 连续、`failure_stage` 三值、事件回调抛异常不影响业务、
+  字段白名单、`stop_reason` 只接受封闭枚举
+- 预算层：假时钟下的超时边界（含等于 deadline）、步数 / 工具额度边界、
+  `timeout=None` 永不过期、非法 `RunLimits`（bool、负数、`timeout<=0`）
+- 控制层：三个检查点的优先级（timeout → step → tool）、批次准入只查不扣、
+  逐条预留、中途超时只算已启动的工具、`repeat_count` 与告警上限、`RunSummary` 快照
+- 接入层：`completed` / `failed` / `stopped` 三种结局、步数与工具额度耗尽、
+  模型请求处超时与批次中途超时、最后一轮返回文本可完成 / 返回 `tool_calls` 一定停、
+  额度不足整批拒绝且不产生 `tool_started`、工具失败也计 `completed`、重复调用告警但仍执行、
+  多调用顺序与 id、两次 run 用不同 `run_id`、`KeyboardInterrupt` / `SystemExit` 保持原样传播、
+  `AgentResult` 四字段不变、CLI 退出码 0 / 1 / 2 / 3
 

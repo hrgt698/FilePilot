@@ -4,6 +4,14 @@
 Registry 是协议无关的（它只认"名字 + 参数"），
 "role": "tool" / "tool_call_id" 这套结构是 OpenAI / DeepSeek 的消息协议。
 把协议格式留在 Registry 里，以后换协议就得改核心类。
+
+执行顺序（每一轮 tool_calls）：
+    批次准入 → 逐个：单次准入 → TOOL_STARTED → execute → TOOL_COMPLETED/FAILED → note_tool_done
+两条硬约束：
+1. 准入必须发生在 TOOL_STARTED 之前。放在之后，一旦被拒就会留下
+   "有 started 没 ended" 的悬空记录，日志自己都圆不上。
+2. 预算是逐条扣的，批次准入只查不扣。这样 tool_calls_used 才等于
+   "真正获得执行许可的数量"，中途超时不会把没启动的工具算进去。
 """
 
 from __future__ import annotations
@@ -27,6 +35,19 @@ class EventSink(Protocol):
     def emit(self, event_type: EventType | str, **fields: Any) -> Any: ...
 
 
+class ToolGuard(Protocol):
+    """执行前的准入协议（由 RunController 实现）。
+
+    同样只要求结构匹配：Runner 不认识预算细节，只负责"问一句、照办"。
+    """
+
+    def before_tool_batch(self, count: int) -> int: ...
+
+    def before_tool_call(self, tool_name: str, arguments: Any = None) -> int: ...
+
+    def note_tool_done(self) -> int: ...
+
+
 def _is_success(envelope: Any) -> bool:
     """工具成功的唯一判据：信封里 ok 明确为 True。
 
@@ -42,6 +63,7 @@ def run_tool_calls(
     *,
     events: EventSink | None = None,
     step: int | None = None,
+    controller: ToolGuard | None = None,
 ) -> list[dict[str, Any]]:
     """按模型给出的顺序逐个执行工具，返回可直接追加到 messages 的 tool 消息。
 
@@ -56,15 +78,27 @@ def run_tool_calls(
     它已经能处理 JSON 字符串，也把非法 JSON 转成失败信封，
     所以这里不需要再包一层 try/except。
 
-    events 是可选的：不传时行为与本阶段之前完全一致，一个事件都不产生。
-    传了就用调用方给的 sink（Agent 的同一个 dispatcher），
-    从而保证工具事件与模型事件共享同一 run_id 和同一套递增 sequence。
+    events / controller 都是可选的：都不传时行为与 Phase 2 完全一致。
+    传了 controller 就等于接受预算管控——批次或单次准入不过时，
+    它抛出的 AgentStopError 会原样冒出去，交给 Agent.run 收尾。
     """
+    # 先物化成 list：批次准入要数个数，而 Iterable 不保证有 __len__
+    calls = list(tool_calls)
+
+    if controller is not None and calls:
+        # 整批只查不扣；不够就整批拒绝，此时一个 TOOL_STARTED 都还没发
+        controller.before_tool_batch(len(calls))
+
     messages: list[dict[str, Any]] = []
 
-    for call in tool_calls:
+    for call in calls:
         name = call.function.name
         call_id = call.id
+
+        repeat_count: int | None = None
+        if controller is not None:
+            # 必须在 TOOL_STARTED 之前：拒绝时不能留下悬空的 started
+            repeat_count = controller.before_tool_call(name, call.function.arguments)
 
         if events is not None:
             # 只记名字和 id。参数可能含路径、文件名，整套回显进日志没有必要
@@ -73,6 +107,8 @@ def run_tool_calls(
                 step=step,
                 tool_name=name,
                 tool_call_id=call_id,
+                # 第一次调用不写这个字段；重复时带上第几次，便于回放
+                repeat_count=repeat_count if repeat_count and repeat_count >= 2 else None,
             )
 
         started_at = time.perf_counter()
@@ -92,6 +128,11 @@ def run_tool_calls(
                     error_type=type(exc).__name__,
                 )
             raise
+        finally:
+            # 执行生命周期结束就记一次，成功失败都算。
+            # 放在 finally：异常路径也不会漏记，否则 used 会永远大于 completed。
+            if controller is not None:
+                controller.note_tool_done()
 
         if events is not None:
             ok = _is_success(envelope)

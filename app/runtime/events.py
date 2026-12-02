@@ -27,6 +27,8 @@ from datetime import datetime, timezone
 from enum import Enum
 from typing import Any, Callable
 
+from app.runtime.exceptions import StopReason
+
 # 事件结构版本。字段增删或语义变化时递增，便于后续回放工具区分。
 SCHEMA_VERSION = "1.0"
 
@@ -50,6 +52,7 @@ class EventType(str, Enum):
     TOOL_FAILED = "tool_failed"
     RUN_COMPLETED = "run_completed"
     RUN_FAILED = "run_failed"
+    RUN_STOPPED = "run_stopped"
 
 
 class FailureStage(str, Enum):
@@ -88,8 +91,20 @@ TEXT_FIELDS = (
     "status",
     "error_type",
     "failure_stage",
+    "stop_reason",
 )
-INT_FIELDS = ("step", "duration_ms", "messages_count", "tools_count", "tool_calls_count")
+INT_FIELDS = (
+    "step",
+    "duration_ms",
+    "messages_count",
+    "tools_count",
+    "tool_calls_count",
+    "steps_used",
+    "tool_calls_used",
+    "repeat_count",
+    "max_steps",
+    "max_tool_calls",
+)
 OPTIONAL_FIELDS = TEXT_FIELDS + INT_FIELDS
 
 _HEX32 = re.compile(r"^[0-9a-f]{32}$")
@@ -139,6 +154,12 @@ class AgentEvent:
     tool_calls_count: int | None = None
     error_type: str | None = None
     failure_stage: str | None = None
+    stop_reason: str | None = None
+    steps_used: int | None = None
+    tool_calls_used: int | None = None
+    repeat_count: int | None = None
+    max_steps: int | None = None
+    max_tool_calls: int | None = None
 
     def to_dict(self) -> dict[str, Any]:
         """转成可以直接 json.dumps 的 dict，省略值为 None 的字段。"""
@@ -276,6 +297,13 @@ class EventFactory:
                 raise EventValidationError(
                     f"未知 failure_stage: {value}"
                 ) from exc
+
+        if name == "stop_reason":
+            # 同上：停止原因是日志里要按值分组的字段，只认 StopReason 里的三个值
+            try:
+                return StopReason(value).value
+            except ValueError as exc:
+                raise EventValidationError(f"未知 stop_reason: {value}") from exc
 
         if name in TEXT_FIELDS:
             if not isinstance(value, str):
