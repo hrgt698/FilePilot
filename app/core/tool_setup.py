@@ -137,10 +137,13 @@ def build_registry(workspace_root: str | Path = DEFAULT_WORKSPACE) -> ToolRegist
     registry.register(
         name="scan_directory",
         description=(
-            "扫描 workspace 内指定目录，返回文件元数据列表"
+            "递归扫描 workspace 内指定目录，返回文件元数据列表"
             "（文件名、相对路径、扩展名、大小、修改时间）。"
             "只读操作，不会读取文件内容，也不会移动或删除文件。"
-            "返回结果中的 truncated 为 true 时，说明结果被 max_files 截断，并非目录全集。"
+            "返回结果中的 truncated 为 true 时，说明结果被截断。"
+            "对于整个工作区的文件数量统计、全局文件大小排序和文件类型统计，"
+            "直接扫描根目录 '.' 即可。"
+            "该操作已经包含全部子目录，不需要重复扫描子目录。"
         ),
         args_model=ScanDirectoryArgs,
         handler=handle_scan_directory,

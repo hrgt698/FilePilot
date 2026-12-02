@@ -163,6 +163,28 @@ python -m app.main --list-dirs
 于是猜出一个不存在的「资料」，绕了一圈才发现目录叫 `images`。
 给它一个专门的探查动作，猜目录这条路径就不需要存在了。
 
+**但"能探查"也会带来"过度探查"**：`scan_directory` 本来就递归，
+扫描 `"."` 时 `images/test.png` 已经在结果里了，再单独扫一次 `images` 完全是重复劳动。
+一次真实运行里模型就是这么干的：
+
+```
+[第 1 轮] list_directories(".")  -> directories=['images']
+          scan_directory(".")    -> file_count=6
+[第 2 轮] scan_directory("images") -> file_count=1   # 这 1 个文件上一轮已经拿到了
+```
+
+这属于**分工没讲清楚**，而不是模型笨。所以约束写了两层：
+
+- **System Prompt**（`agent.py`）讲行为规则：全局统计、全局最大文件、类型分布，
+  直接扫 `"."` 一次就够，不要对已包含在结果里的子目录重复扫描；
+  只有用户明确要求单独分析某个子目录时才再扫。
+- **Tool Description**（`tool_setup.py`）讲能力边界：`scan_directory`
+  "递归扫描"、"结果已包含全部子目录，不需要重复扫描子目录"。
+
+两层一起写，是因为它们回答的是不同问题：Prompt 说"该怎么做"，Description 说"这个工具到底是什么"。
+改完实测：全局统计类问题稳定只用 1 次工具调用；分类问题会先 `list_directories`，
+再扫根目录一次，从 `relative_path` 推导每类数量——依然没有逐个子目录重复扫描。
+
 > 一个真实的坑：`list_directories` 最初把 `directory` 原样回显，
 > 而 handler 传给它的是 `_resolve_within()` 解析后的**绝对路径**，
 > 于是整条 `C:\Users\<用户名>\...` 跟着 `role="tool"` 消息进了模型上下文——
@@ -220,26 +242,31 @@ $env:FILEPILOT_PYTHON = "C:\你的路径\envs\filepilot\python.exe"
 失败信封没有打断循环，模型读到 `目录不存在: 资料` 后改用自己扫出来的目录名，
 第 3 轮才给出结论。这就是把异常转成信封、而不是让程序 Traceback 的意义。
 
-**为什么还需要 `max_steps`**：脱敏之后模型看不到真实目录名，会靠猜，
-猜错就重扫，天然有绕圈的可能。步数上限是最后一道闸。
+**为什么还需要 `max_steps`**：模型会猜目录、也会重复调用工具，
+步数上限是最后一道闸——它不评价动作对不对，只保证循环一定会停。
 
-补上 `list_directories` 之后，同样的场景不再靠猜（`python scripts/ask_agent.py "帮我看看资料目录下面分了哪些类别，每类里有多少文件？"`）：
+约束分工写清楚之后，全局统计类问题只用一次调用：
 
 ```
 [第 1 轮] 模型请求工具
-  - list_directories({"directory": "."})
-    -> ok=true   directory=. directories=['images']
-[第 2 轮] 模型请求工具
-  - list_directories({"directory": "images"})
-    -> ok=true   directory=images directories=[]
-[第 3 轮] 模型请求工具
-  - scan_directory({"directory": "images", "max_files": 200})
-    -> ok=true   file_count=1 truncated=False
+  - scan_directory({"directory": ".", "max_files": 500})
+    -> ok=true   file_count=6 truncated=False
 ```
 
-先列根目录拿到真实分类，再确认 `images` 里面没有更深一层，最后才扫文件。
-每一步的依据都来自上一步的真实返回，而不是模型的想象。这就从"猜对为止"
-变成了"看到再决定"。
+分类类问题会先探查再扫（`python scripts/ask_agent.py "帮我看看资料目录下面分了哪些类别，每类里有多少文件？"`）：
+
+```
+[第 1 轮] 模型请求工具
+  - list_directories({"directory": ".", "max_directories": 200})
+    -> ok=true   directory=. directories=['images']
+[第 2 轮] 模型请求工具
+  - scan_directory({"directory": ".", "max_files": 500})
+    -> ok=true   file_count=6 truncated=False
+```
+
+先列根目录拿到真实分类，再扫根目录一次，从 `relative_path` 推导每类数量。
+每一步的依据都来自上一步的真实返回，而不是模型的想象。
+这就从"猜对为止"变成了"看到再决定"，而且不再重复扫描子目录。
 
 ## 测试
 
