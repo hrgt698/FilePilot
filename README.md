@@ -45,6 +45,7 @@ FilePilot/
 │   ├── input/                  # 工具唯一允许访问的根目录
 │   └── output/                 # 执行结果
 ├── scan.bat                    # 一键扫描（免 conda 激活）
+├── ask.bat                     # 一键跑 Agent 闭环（参数原样透传）
 ├── test.bat                    # 一键跑测试
 ├── pytest.ini                  # 只收集 tests/，避免误收集实验脚本
 ├── .env.example                # 环境变量模板（复制为 .env 后填 key）
@@ -62,7 +63,7 @@ conda activate filepilot
 pip install -r requirements.txt
 ```
 
-`scan.bat` / `test.bat` 默认调用 PATH 上的 `python`，所以**先激活环境**再运行。
+`scan.bat` / `test.bat` / `ask.bat` 默认调用 PATH 上的 `python`，所以**先激活环境**再运行。
 
 如果你的 PowerShell 从未执行过 `conda init powershell`，
 `conda activate` 会静默失效（`python` 仍指向 base）。这种情况下可以绕过激活，
@@ -72,6 +73,8 @@ pip install -r requirements.txt
 $env:FILEPILOT_PYTHON = "C:\你的路径\envs\filepilot\python.exe"
 ```
 
+`ask_agent.py` 额外依赖 `openai`，跑在没装依赖的 base 环境里会直接给出提示而不是 Traceback。
+
 ## 使用
 
 ```powershell
@@ -79,12 +82,16 @@ cd <项目目录>
 
 .\scan.bat                          # 扫默认 workspace\input
 .\scan.bat "D:\待整理" 500            # 扫指定目录，最多返回 500 个文件
+.\ask.bat "统计文件数量，找出最大的五个"  # 跑完整 Agent 闭环
 .\test.bat                          # 跑测试
 ```
 
 ```powershell
 # 打印已注册工具的 JSON Schema（就是将来发给模型的那份说明书）
 python -m app.main --list-tools
+
+# 只列子目录，不发请求给模型
+python -m app.main --list-dirs
 ```
 
 ## 分层设计
