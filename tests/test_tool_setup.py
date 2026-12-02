@@ -118,10 +118,14 @@ def list_dirs(registry, **arguments):
     return registry.execute("list_directories", arguments)
 
 
-def test_both_tools_registered():
+def test_all_tools_registered():
     registry = build_registry("workspace/input")
 
-    assert set(registry.names()) == {"scan_directory", "list_directories"}
+    assert set(registry.names()) == {
+        "scan_directory",
+        "list_directories",
+        "analyze_directory",
+    }
 
 
 def test_list_dirs_defaults_to_root(workspace):
@@ -268,6 +272,72 @@ def test_schema_exposes_offset():
 
     assert schema["properties"]["offset"]["default"] == 0
     assert schema["properties"]["offset"]["minimum"] == 0
+
+
+# ---------- analyze_directory ----------
+
+
+def analyze(registry, **arguments):
+    return registry.execute("analyze_directory", arguments)
+
+
+def test_analyze_workspace_root(workspace):
+    envelope = analyze(build_registry(workspace))
+
+    assert envelope["ok"] is True
+    result = envelope["result"]
+    assert result["total_file_count"] == 3
+    assert result["category_counts"] == {"root": 2, "images": 1}
+    assert result["truncated"] is False
+
+
+@pytest.mark.parametrize(
+    "bad_directory",
+    ["..", "../", "images/../../", "C:/Windows", "/etc"],
+)
+def test_analyze_rejects_path_escape(workspace, bad_directory):
+    envelope = analyze(build_registry(workspace), directory=bad_directory)
+
+    assert envelope["ok"] is False
+    assert envelope["tool_name"] == "analyze_directory"
+    assert envelope["error"] == "ValueError"
+
+
+def test_analyze_error_message_is_relative(workspace):
+    envelope = analyze(build_registry(workspace), directory="nope")
+
+    assert envelope["ok"] is False
+    assert envelope["error"] == "FileNotFoundError"
+    assert envelope["message"] == "目录不存在: nope"
+    assert str(workspace) not in envelope["message"]
+
+
+def test_analyze_result_does_not_leak_absolute_path(workspace):
+    envelope = analyze(build_registry(workspace), directory=".")
+
+    assert envelope["result"]["directory"] == "."
+    assert str(workspace) not in json.dumps(envelope, ensure_ascii=False)
+
+
+def test_analyze_out_of_range_top_n(workspace):
+    for bad in (0, 51):
+        envelope = analyze(build_registry(workspace), top_n=bad)
+        assert envelope["ok"] is False
+        assert envelope["error"] == "ToolArgumentsError"
+        assert "top_n" in envelope["message"]
+
+
+def test_analyze_schema_defaults():
+    registry = build_registry("workspace/input")
+    tools = {tool["function"]["name"]: tool for tool in registry.to_openai_tools()}
+
+    schema = tools["analyze_directory"]["function"]["parameters"]
+
+    assert schema["properties"]["directory"]["default"] == "."
+    assert schema["properties"]["top_n"]["default"] == 5
+    assert schema["properties"]["max_files"]["default"] == 5000
+    assert schema.get("required", []) == []
+
 
 
 

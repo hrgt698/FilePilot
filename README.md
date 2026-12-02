@@ -7,7 +7,8 @@
 - 第一阶段：File Scanner，把文件系统状态转换成结构化数据
 - 第二阶段：Tool Registry，为 Tool Calling 准备通用注册与调用机制
 - 第三阶段：Agent Loop，模型自行决定调哪个工具，结果回填后继续推理直到给出结论
-- 当前补充：`list_directories`，让 Agent 先探查目录结构，不再靠猜目录名
+- 当前补充：`list_directories` 探查目录结构、`scan_directory` 的 `offset` 分页、
+  `analyze_directory` 由 Python 完成聚合统计
 
 ## 目录结构
 
@@ -27,7 +28,8 @@ FilePilot/
 │   │   └── tool_setup.py       # 把具体工具装配进 Registry（含路径边界与错误脱敏）
 │   └── tools/
 │       ├── __init__.py
-│       ├── file_scanner.py     # 扫描文件元数据
+│       ├── file_scanner.py     # 遍历 + 元数据 + 分页（validate_root / iter_file_entries 是共用底座）
+│       ├── directory_analyzer.py # 流式聚合：总数、分类、扩展名、Top N
 │       └── dir_lister.py       # 只列直接子目录，不递归
 ├── scripts/
 │   ├── probe_tool_call.py      # 只验证"模型会不会请求工具"，不执行
@@ -35,6 +37,7 @@ FilePilot/
 ├── tests/
 │   ├── test_file_scanner.py
 │   ├── test_dir_lister.py
+│   ├── test_directory_analyzer.py
 │   ├── test_tool_registry.py
 │   ├── test_tool_setup.py
 │   ├── test_tool_runner.py
@@ -380,17 +383,90 @@ scan_directory(directory=".", max_files=100, offset=900) -> next_offset=null
 总数、每目录数量、扩展名分布、最大 N 个、总大小都由代码算，
 模型只负责选工具和解释结果。分页用于"逐条浏览"，聚合用于"一次性统计"，两者不是替代关系。
 
+## 聚合：确定性计算交给 Python
+
+`analyze_directory` 递归统计一个目录，**不返回任何完整文件清单**，只回聚合结果：
+
+| 字段 | 含义 |
+|---|---|
+| `scanned_file_count` | 实际统计到的文件数量 |
+| `total_file_count` | 完整时是准确总数；被截断时是 `null` |
+| `truncated` | 是否因触达 `max_files` 提前停止 |
+| `total_size_bytes` | 统计到的文件总字节数 |
+| `category_counts` | 各**一级目录**的文件数，根目录文件归入 `root` |
+| `extension_counts` | 扩展名分布，无扩展名的键是 `""` |
+| `largest_files` | 最大的 N 个（默认 5），只含 name / relative_path / extension / size_bytes |
+
+三点实现决定：
+
+- **共用遍历**：`file_scanner` 抽出 `validate_root()` 与 `iter_file_entries()`，
+  `scan_directory` 与 `analyze_directory` 都走这一条路径。分页顺序、符号链接跳过、
+  扩展名识别只有一份实现，不会两个工具各写一套然后慢慢漂移。
+- **流式聚合**：遍历时边读边累加，内存只随"分类种类 / 扩展名种类"增长，
+  不随文件数量增长；不保存任何完整元数据。
+- **Top N 用堆**：维护一个大小为 N 的小顶堆，"堆顶 = 最该被淘汰的那个"。
+  排序规则写进 `__lt__`：大小更小的先淘汰，大小相同则路径更大的先淘汰，
+  于是最终留下的正是"大小降序、同大小路径升序"的前 N 个，且从不对全量做排序。
+
+`total_file_count` 在截断时为 `null` 而不是"扫到的数量"，是刻意的：
+把 `5000` 冒充成"总共 5000 个"是最容易犯、也最难被发现的谎报。
+
+结果里自带一个 `"ok": true`，信封顶层也有 `ok`——两者恒等，是重复信息。
+保留它只是为了让工具结果自身可读；如果你倾向"单一事实来源"，删掉一行即可。
+
+真实输出（`demo/sample_workspace`）：
+
+```json
+{
+  "scanned_file_count": 8,
+  "total_file_count": 8,
+  "truncated": false,
+  "total_size_bytes": 241833,
+  "category_counts": {"projects": 3, "papers": 2, "reports": 2, "images": 1},
+  "extension_counts": {".pdf": 2, ".docx": 1, ".md": 1, ".png": 1, ".py": 1, ".txt": 1, ".xlsx": 1},
+  "largest_files": [
+    {"name": "paper1.pdf", "size_bytes": 102399, ...},
+    {"name": "paper2.pdf", "size_bytes": 51199, ...},
+    {"name": "report.docx", "size_bytes": 51199, ...},
+    {"name": "experiment.xlsx", "size_bytes": 30719, ...},
+    {"name": "test.png", "size_bytes": 4095, ...}
+  ]
+}
+```
+
+`demo/large_workspace`（1000 个文件）一次调用即完成：`total_file_count=1000`、
+`category_counts={"root": 1000}`、`extension_counts={".txt": 1000}`、
+`total_size_bytes=12893`，Top 5 里最长的 `file_1000.txt`（14 字节）排第一，
+其余 13 字节的按路径升序取 `file_0100`…`file_0103`。
+
+同一类问题交给 Agent 时，它只用一次 `analyze_directory` 调用、两轮就给出报告：
+
+```
+[第 1 轮] analyze_directory({"directory": ".", "top_n": 5})
+          -> ok=true  total_file_count=8 truncated=false
+```
+
+**工具选择规则**（写进 system prompt 与工具描述）：
+整体统计 / 分类统计 / 类型分布 / 最大文件排序 → `analyze_directory`；
+要看具体文件清单 → `scan_directory`；
+要逐页取明细 → `scan_directory` 的 `offset` / `next_offset`。
+只要 `truncated=true`，都不得描述成完整统计。
+
+
 ## 测试
 
 ```powershell
 .\test.bat
 ```
 
-93 个用例（另有 1 个在 Windows 上因无法创建目录符号链接而自动跳过），覆盖：
+128 个用例（另有 2 个在 Windows 上因无法创建符号链接而自动跳过），覆盖：
 
 - 扫描：递归、目录不存在、误传文件、`max_files` 截断、恰好等于上限不误报、非法参数、复合后缀、扩展名边界
 - 分页：首页 `next_offset`、末页 `null`、**1000 文件 10 页遍历无重复无遗漏**、跨页顺序稳定、
   空目录、恰好一整页、末尾不满一页、offset 越界与等于总数、负数 offset、非整数 offset、跨页保留复合后缀
+- 聚合：空目录、根目录文件归 `root`、多级子目录只算第一级、扩展名分布、总大小、Top N、
+  同大小按路径升序、Top N 大于文件数、**1000 文件完整统计**、超上限时 `total_file_count` 为 `null`、
+  恰好等于上限不误报、非法参数、符号链接一致、以及**两个演示工作区的 Ground Truth 断言**
 - 目录枚举：只列目录不列文件、不递归、空目录、`max_directories` 截断、恰好等于上限不误报、
   排序稳定、非法上限、目录不存在、误传文件、符号链接跳过
 - 注册中心：注册与执行、JSON 字符串参数、参数校验失败、未注册工具、重复注册、非法注册、Schema 导出、

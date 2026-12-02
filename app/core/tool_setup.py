@@ -15,6 +15,11 @@ from typing import Any
 from pydantic import BaseModel, ConfigDict, Field
 
 from app.core.tool_registry import ToolRegistry
+from app.tools.directory_analyzer import (
+    DEFAULT_MAX_SCAN_FILES,
+    DEFAULT_TOP_N,
+    analyze_directory,
+)
 from app.tools.dir_lister import DEFAULT_MAX_DIRECTORIES, list_directories
 from app.tools.file_scanner import scan_directory
 
@@ -109,6 +114,34 @@ class ListDirectoriesArgs(BaseModel):
     )
 
 
+class AnalyzeDirectoryArgs(BaseModel):
+    """analyze_directory 工具的参数。"""
+
+    model_config = ConfigDict(extra="forbid")
+
+    directory: str = Field(
+        default=".",
+        description=(
+            "相对 workspace 根目录的目录路径，'.' 表示根目录本身。"
+            "不接受绝对路径，也不允许包含 '..'"
+        ),
+    )
+    top_n: int = Field(
+        default=DEFAULT_TOP_N,
+        ge=1,
+        le=50,
+        description="返回最大的几个文件，默认 5",
+    )
+    max_files: int = Field(
+        default=DEFAULT_MAX_SCAN_FILES,
+        ge=1,
+        le=50000,
+        description=(
+            "最多统计多少个文件，超过即 truncated=true 且 total_file_count 为 null"
+        ),
+    )
+
+
 def _resolve_within(workspace_root: Path, directory: str) -> Path:
     """把相对目录解析成真实路径，并强制它留在 workspace 之内。
 
@@ -157,16 +190,32 @@ def build_registry(workspace_root: str | Path = DEFAULT_WORKSPACE) -> ToolRegist
         result["directory"] = directory
         return result
 
+    def handle_analyze_directory(
+        directory: str = ".",
+        top_n: int = DEFAULT_TOP_N,
+        max_files: int = DEFAULT_MAX_SCAN_FILES,
+    ) -> dict[str, Any]:
+        with _sanitized_errors(directory):
+            target = _resolve_within(root, directory)
+            result = analyze_directory(
+                str(target), top_n=top_n, max_files=max_files
+            )
+
+        # 同上：回显用相对写法，不外泄本机路径
+        result["directory"] = directory
+        return result
+
     registry.register(
         name="scan_directory",
         description=(
-            "递归扫描 workspace 内指定目录，返回文件元数据列表"
+            "递归扫描 workspace 内指定目录，返回**逐个文件**的元数据列表"
             "（文件名、相对路径、扩展名、大小、修改时间）。"
             "只读操作，不会读取文件内容，也不会移动或删除文件。"
             "支持分页：offset 指定起点，max_files 指定每页条数，"
             "返回的 next_offset 为 null 才表示已经取到最后一页。"
-            "对于整个工作区的文件数量统计、全局文件大小排序和文件类型统计，"
-            "直接扫描根目录 '.' 即可；该操作已经包含全部子目录，不需要重复扫描子目录。"
+            "适合「把具体文件列给我看」「逐个列出这些文件」这类需求。"
+            "如果只是要总数、分类统计、类型分布、最大文件排序，"
+            "改用 analyze_directory，不要用本工具把整库明细搬进上下文。"
             "如果返回 truncated=true，说明后面还有数据，"
             "不得把这一页描述成完整统计结果，可继续用 next_offset 取下一页。"
         ),
@@ -183,6 +232,21 @@ def build_registry(workspace_root: str | Path = DEFAULT_WORKSPACE) -> ToolRegist
         ),
         args_model=ListDirectoriesArgs,
         handler=handle_list_directories,
+    )
+
+    registry.register(
+        name="analyze_directory",
+        description=(
+            "递归统计 workspace 内指定目录，由 Python 完成计算，只返回聚合结果："
+            "文件总数、各一级目录的文件数、扩展名分布、总字节数、最大的 N 个文件。"
+            "只读元数据，不读文件内容，也不返回完整文件清单。"
+            "整体统计、分类统计、文件类型分布、最大文件排序，都优先用它。"
+            "根目录下的文件在 category_counts 里归为 root。"
+            "如果 truncated=true，说明达到统计上限，total_file_count 为 null，"
+            "此时不得把结果描述成完整统计。"
+        ),
+        args_model=AnalyzeDirectoryArgs,
+        handler=handle_analyze_directory,
     )
 
     return registry
