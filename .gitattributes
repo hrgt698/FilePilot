@@ -1,0 +1,10 @@
+# Windows 批处理必须是 CRLF，否则 cmd 解析 if/else 块会出错
+# （曾出现 PY 被赋成带引号的 "python"，报 '"python"' 不是内部或外部命令）
+*.bat text eol=crlf
+
+# 其余文本统一 LF，避免跨平台 diff 噪声
+*.py text eol=lf
+*.md text eol=lf
+*.ini text eol=lf
+*.txt text eol=lf
+*.example text eol=lf
