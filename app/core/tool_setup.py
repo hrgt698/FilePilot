@@ -21,6 +21,19 @@ from app.tools.file_scanner import scan_directory
 DEFAULT_WORKSPACE = "workspace/input"
 
 
+def workspace_label(workspace_root: str | Path) -> str:
+    """给模型看的根目录称呼。
+
+    提示词会进模型上下文，所以不能把 C:\\Users\\<用户名>\\... 这种绝对路径写进去。
+    传相对路径就原样保留（demo/sample_workspace），
+    传绝对路径只取最后一段目录名（sample_workspace）。
+    """
+    path = Path(workspace_root)
+    if path.is_absolute():
+        return path.name
+    return path.as_posix()
+
+
 @contextmanager
 def _sanitized_errors(directory: str):
     """把 handler 抛出的异常改写成"只含相对路径"的说法。

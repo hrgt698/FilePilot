@@ -8,7 +8,7 @@ import json
 
 import pytest
 
-from app.core.tool_setup import build_registry
+from app.core.tool_setup import build_registry, workspace_label
 
 
 @pytest.fixture
@@ -208,4 +208,33 @@ def test_list_dirs_schema_has_default_directory():
     # directory 有默认值，所以没有必填字段；Pydantic 此时不会输出 required 键
     assert schema.get("required", []) == []
     assert schema["properties"]["max_directories"]["default"] == 100
+
+
+# ---------- 切换工作区 ----------
+
+
+def test_workspace_label_keeps_relative_path():
+    assert workspace_label("workspace/input") == "workspace/input"
+    assert workspace_label("demo\\sample_workspace") == "demo/sample_workspace"
+
+
+def test_workspace_label_hides_absolute_path(tmp_path):
+    """提示词会进模型上下文，绝对路径只能退化成目录名。"""
+    label = workspace_label(tmp_path)
+
+    assert label == tmp_path.name
+    assert str(tmp_path) not in label
+
+
+def test_registry_binds_custom_root(tmp_path):
+    (tmp_path / "docs").mkdir()
+    (tmp_path / "docs" / "a.txt").write_text("x")
+    registry = build_registry(tmp_path)
+
+    envelope = registry.execute("list_directories", {"directory": "."})
+    assert envelope["result"]["directories"] == ["docs"]
+
+    envelope = registry.execute("scan_directory", {"directory": "docs"})
+    assert envelope["result"]["file_count"] == 1
+
 

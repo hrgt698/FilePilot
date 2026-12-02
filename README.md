@@ -40,9 +40,14 @@ FilePilot/
 │   ├── test_tool_runner.py
 │   └── test_agent.py           # 用假 client 离线测试循环，不消耗额度
 ├── demo/
-│   └── boundary/               # 截图用的 12 个演示文件
+│   ├── boundary/               # 截图用的 12 个演示文件
+│   └── sample_workspace/       # 多分类演示资料库（4 类 8 个文件）
+│       ├── images/             # 1 个 .png
+│       ├── papers/             # 2 个 .pdf
+│       ├── projects/           # .md / .py / .txt
+│       └── reports/            # .docx / .xlsx
 ├── workspace/
-│   ├── input/                  # 工具唯一允许访问的根目录
+│   ├── input/                  # 工具默认访问的根目录
 │   └── output/                 # 执行结果
 ├── scan.bat                    # 一键扫描（免 conda 激活）
 ├── ask.bat                     # 一键跑 Agent 闭环（参数原样透传）
@@ -85,6 +90,16 @@ cd <项目目录>
 .\ask.bat "统计文件数量，找出最大的五个"  # 跑完整 Agent 闭环
 .\test.bat                          # 跑测试
 ```
+
+`ask.bat` 可以指定资料库根目录，其他用户 clone 下来也能指向自己的目录：
+
+```powershell
+.\ask.bat --workspace demo\sample_workspace "帮我分析整个资料库"
+.\ask.bat --workspace D:\我的资料 "统计文件数量"
+.\ask.bat --workspace demo\large_workspace "这个资料库一共有多少个文件？"
+```
+
+也可以直接用 `python scripts\ask_agent.py --workspace ... "..."`，参数完全一致。
 
 ```powershell
 # 打印已注册工具的 JSON Schema（就是将来发给模型的那份说明书）
@@ -268,13 +283,71 @@ $env:FILEPILOT_PYTHON = "C:\你的路径\envs\filepilot\python.exe"
 每一步的依据都来自上一步的真实返回，而不是模型的想象。
 这就从"猜对为止"变成了"看到再决定"，而且不再重复扫描子目录。
 
+## 演示资料库与压力测试
+
+`demo/sample_workspace` 是给 Agent 用的真实场景，4 个分类、8 个文件。
+它的统计结果是固定的，可以当 Ground Truth 用：
+
+| 分类 | 文件数 | 类型 |
+|---|---|---|
+| `images` | 1 | `.png` |
+| `papers` | 2 | `.pdf` |
+| `projects` | 3 | `.md`、`.py`、`.txt` |
+| `reports` | 2 | `.docx`、`.xlsx` |
+| **合计** | **8** | **7 种扩展名** |
+
+最大的五个（逐个核对过字节数）：`paper1.pdf` 102,399 → `paper2.pdf` 51,199 →
+`report.docx` 51,199 → `experiment.xlsx` 30,719 → `test.png` 4,095。
+
+> 注意：8 个文件、7 种扩展名。不是"5 种"——`.pdf` 出现两次，其余各一次。
+
+跑综合任务（统计每类数量、类型分布、最大五个）：
+
+```powershell
+.\ask.bat --workspace demo\sample_workspace "帮我分析整个资料库，统计每个文件夹的文件数量和文件类型分布，并找出最大的五个文件。"
+```
+
+实测 2 轮收工：第 1 轮并行 `list_directories(".")` + `scan_directory(".", 500)`，
+第 2 轮直接给报告。报告里的 8 个文件、1/2/3/2 分布、7 种类型、五个文件大小全部与上表一致。
+
+**大目录压力测试**。1000 个文件用脚本生成，不入库（`.gitignore` 里已忽略 `demo/large_workspace/`）：
+
+```powershell
+python -c "from pathlib import Path; p=Path('demo/large_workspace'); p.mkdir(parents=True, exist_ok=True); [(p/f'file_{i:04d}.txt').write_text(f'Test file {i}') for i in range(1,1001)]"
+```
+
+`scan_directory` 在不同上限下的行为（实测）：
+
+| `max_files` | 返回数量 | `truncated` | JSON 体积 | 耗时 |
+|---|---|---|---|---|
+| 100 | 100 | true | 14 KB | 5 ms |
+| 500 | 500 | true | 70 KB | 14 ms |
+| 999 | 999 | true | 140 KB | 22 ms |
+| 1000 | 1000 | false | 141 KB | 23 ms |
+| 1001 | 1000 | false | 141 KB | 22 ms |
+
+999 仍然 `true`（第 1000 个确实存在），1000 与 1001 都是 `false`——
+"多探一个"的判定在千文件规模上没有出现误报。
+
+Agent 在截断结果面前的表现（`.\ask.bat --workspace demo\large_workspace "这个资料库一共有多少个文件？"`）：
+
+```
+[第 1 轮] scan_directory({"directory": ".", "max_files": 500}) -> file_count=500 truncated=True
+...
+最终回答：无法给出精确数字……至少有 500 个文件，但实际可能更多。
+```
+
+它没有把 500 说成 1000，也没有把截断结果描述成完整统计。同时它自己指出了产品缺口：
+**单次扫描上限 500、不支持分页**，所以超过 500 就是不可知的。
+这是下一步该补的能力（`offset` 分页），而不是靠调大上限硬扛。
+
 ## 测试
 
 ```powershell
 .\test.bat
 ```
 
-74 个用例（另有 1 个在 Windows 上因无法创建目录符号链接而自动跳过），覆盖：
+77 个用例（另有 1 个在 Windows 上因无法创建目录符号链接而自动跳过），覆盖：
 
 - 扫描：递归、目录不存在、误传文件、`max_files` 截断、恰好等于上限不误报、非法参数、复合后缀、扩展名边界
 - 目录枚举：只列目录不列文件、不递归、空目录、`max_directories` 截断、恰好等于上限不误报、
@@ -282,7 +355,8 @@ $env:FILEPILOT_PYTHON = "C:\你的路径\envs\filepilot\python.exe"
 - 注册中心：注册与执行、JSON 字符串参数、参数校验失败、未注册工具、重复注册、非法注册、Schema 导出、
   以及**handler 抛异常时返回失败信封而不是抛出**
 - 装配层：根目录与子目录、`max_files` / `max_directories` 透传、**路径越界拒绝**、参数范围、Schema 必填项、
-  **错误消息不含本机绝对路径**、**结果信封不含本机绝对路径（含 `directory` 回显）**
+  **错误消息不含本机绝对路径**、**结果信封不含本机绝对路径（含 `directory` 回显）**、
+  **工作区切换（自定义根目录 + 提示词里的路径退化为目录名）**
 - 执行层：多个 `tool_calls` 的顺序与 ID 对应、content 是 JSON 字符串、非法 JSON / 未知工具都变成失败消息
 - 循环层（用假 client，不消耗额度）：无工具调用时一步结束、assistant 的 `tool_calls` 原样保留且只含三个字段、
   `tool_call_id` 配对、同一轮多个调用的顺序、第二次请求的消息序列、工具失败后循环继续、

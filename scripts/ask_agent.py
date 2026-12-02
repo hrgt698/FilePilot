@@ -7,6 +7,7 @@
 不带参数时用一个默认问题，方便直接看效果。
 """
 
+import argparse
 import json
 import sys
 from pathlib import Path
@@ -14,42 +15,55 @@ from pathlib import Path
 # 脚本在子目录里，sys.path[0] 是 scripts/ 而非项目根，手动补上才能 import app
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
-try:
-    from app.core.llm_client import MODEL_NAME, client  # noqa: E402
-except ModuleNotFoundError as exc:
-    # 最常见的失败：用了没装依赖的 base 环境（比如 Anaconda base 3.13）。
-    # 与其甩一段 Traceback，不如直接把该怎么做写清楚。
-    if exc.name == "openai":
-        print("缺少 openai 包：当前解释器不是装了依赖的环境。")
-        print(f"  当前解释器: {sys.executable}")
-        print("  处理方式（任选其一）：")
-        print("    1) 先激活环境：conda activate filepilot")
-        print("    2) 或直接指定解释器，再用 ask.bat 运行：")
-        print('       $env:FILEPILOT_PYTHON = "C:\\...\\envs\\filepilot\\python.exe"')
-        print('       .\\ask.bat "帮我统计文件数量"')
-        raise SystemExit(1)
-    raise
-
-from app.agent.agent import DEFAULT_SYSTEM_PROMPT, Agent  # noqa: E402
-from app.core.tool_setup import DEFAULT_WORKSPACE, build_registry  # noqa: E402
+from app.agent.agent import DEFAULT_SYSTEM_PROMPT, MAX_STEPS, Agent  # noqa: E402
+from app.core.tool_setup import (  # noqa: E402
+    DEFAULT_WORKSPACE,
+    build_registry,
+    workspace_label,
+)
 
 
 DEFAULT_QUESTION = "帮我看看资料目录里有多少个文件，最大的五个文件是什么？"
 
 
-def build_system_prompt() -> str:
-    """在默认提示词上补一句"根目录在哪"。
+def load_llm():
+    """按需加载 DeepSeek 客户端。
+
+    放在 main() 里而不是模块顶层，是为了让 --help 在没装 openai 的环境里也能用：
+    参数说明属于好用性，不该被一个第三方包挡住。
+    """
+    try:
+        from app.core.llm_client import MODEL_NAME, client
+    except ModuleNotFoundError as exc:
+        # 最常见的失败：用了没装依赖的 base 环境（比如 Anaconda base 3.13）。
+        # 与其甩一段 Traceback，不如直接把该怎么做写清楚。
+        if exc.name == "openai":
+            print("缺少 openai 包：当前解释器不是装了依赖的环境。")
+            print(f"  当前解释器: {sys.executable}")
+            print("  处理方式（任选其一）：")
+            print("    1) 先激活环境：conda activate filepilot")
+            print("    2) 或直接指定解释器，再用 ask.bat 运行：")
+            print('       $env:FILEPILOT_PYTHON = "C:\\...\\envs\\filepilot\\python.exe"')
+            print('       .\\ask.bat "帮我统计文件数量"')
+            raise SystemExit(1)
+        raise
+    return MODEL_NAME, client
+
+
+def build_system_prompt(workspace_root: str) -> str:
+    """在默认提示词上补一句"根目录是哪一层"。
 
     模型看不到磁盘布局，只知道 directory 是"相对根目录的路径"。
     用户说"扫描 workspace/input"时，模型会把它当成根目录下面的一个子目录去找，
     于是得出"不存在 input"这种技术上正确、读起来很蠢的结论。
-    这一句把映射关系说清楚：'.' 就是 workspace/input 本身。
+    这里补的称呼来自 workspace_label()，绝对路径会被退化成目录名，不进模型上下文。
     """
+    label = workspace_label(workspace_root)
     return (
         f"{DEFAULT_SYSTEM_PROMPT}"
-        f"资料库根目录对应磁盘上的 {DEFAULT_WORKSPACE}，"
-        '用户所说的「workspace/input」「资料目录」「根目录」都指它本身，'
-        '此时 directory 用 "."，不要再多加一层 input。'
+        f"本次绑定的工作区根目录是 {label}，"
+        "用户所说的「workspace」「资料库」「资料目录」「根目录」都指它本身，"
+        '此时 directory 用 "."，不要再往下多加一层目录名。'
     )
 
 
@@ -69,15 +83,43 @@ def summarize(envelope: dict) -> str:
     return "ok=true   " + json.dumps(result, ensure_ascii=False)[:120]
 
 
+def build_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(
+        description="跑一次 FilePilot 任务：模型自己决定调哪个工具，直到给出结论"
+    )
+    parser.add_argument(
+        "question",
+        nargs="*",
+        help="自然语言任务；不传则用默认问题",
+    )
+    parser.add_argument(
+        "--workspace",
+        default=str(DEFAULT_WORKSPACE),
+        help=f"资料库根目录（默认 {DEFAULT_WORKSPACE}）",
+    )
+    parser.add_argument(
+        "--max-steps",
+        type=int,
+        default=MAX_STEPS,
+        help=f"循环步数上限（默认 {MAX_STEPS}）",
+    )
+    return parser
+
+
 def main() -> None:
-    question = " ".join(sys.argv[1:]).strip() or DEFAULT_QUESTION
-    print(f"用户: {question}\n")
+    args = build_parser().parse_args()
+    question = " ".join(args.question).strip() or DEFAULT_QUESTION
+    model_name, client = load_llm()
+
+    print(f"用户: {question}")
+    print(f"工作区: {args.workspace}\n")
 
     agent = Agent(
         client,
-        MODEL_NAME,
-        build_registry(),
-        system_prompt=build_system_prompt(),
+        model_name,
+        build_registry(args.workspace),
+        system_prompt=build_system_prompt(args.workspace),
+        max_steps=args.max_steps,
     )
     result = agent.run(question)
 

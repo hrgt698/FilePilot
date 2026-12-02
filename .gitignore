@@ -17,6 +17,9 @@ htmlcov/
 workspace/output/*
 !workspace/output/.gitkeep
 
+# 压力测试目录：用脚本生成，不入库
+demo/large_workspace/
+
 # 编辑器
 .idea/
 .vscode/
